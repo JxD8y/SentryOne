@@ -1,0 +1,12 @@
+<Solution>
+  <Configurations>
+    <Platform Name="ARM64" />
+    <Platform Name="x64" />
+  </Configurations>
+  <Project Path="SentryDrv/SentryDrv.vcxproj">
+    <Deploy />
+  </Project>
+  <Project Path="SentrySrv/SentrySrv.vcxproj">
+    <Platform Project="x64" />
+  </Project>
+</Solution>
