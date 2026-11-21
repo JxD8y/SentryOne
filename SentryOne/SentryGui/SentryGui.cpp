@@ -40,10 +40,14 @@ void RenderSentryWindow() {
     static std::string status_message = "";
     static bool status_is_error = false;
     static std::vector<std::string> debug_logs = {
-        "[INIT] VaultGuard Engine v2.4.1 initialized.",
-        "[CRYPTO] Cipher suite: XTS-AES-256 + Argon2id KDF (64 MB, 3 iterations).",
-        "[DISK] Target volume: \\\\.\\PhysicalDrive1 (NVMe SSD - 1.0 TB) [LOCKED]"
+        "[INIT] UI Loaded!"
     };
+
+    static std::string enc_alg_name = "XTS-AES-256";
+    static std::string vol_name = "NVMe_Data";
+    static std::string vol_sym_name = "D:\\";
+    static std::string vol_cap = "1.0 TB";
+    static std::string vol_sect = "4096B";
 
     // --- 1. Full-Viewport Background Window ---
     ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
@@ -90,16 +94,16 @@ void RenderSentryWindow() {
             // App & Technology Header
             ImGui::TextColored(ImVec4(0.38f, 0.65f, 0.98f, 1.00f), "SentryOne");
             ImGui::SameLine();
-            ImGui::TextDisabled("|  XTS-AES-256 Disk Encryption");
+            ImGui::TextDisabled("|  %s", enc_alg_name.c_str());
 
             ImGui::Dummy(ImVec2(0.0f, 6.0f * dpi_scale));
 
             // Main Prompt Heading
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.96f, 0.98f, 1.00f));
-            ImGui::Text("Unlock Encrypted Volume");
+            ImGui::Text("Unlock Encrypted Volume %s", vol_sym_name.c_str());
             ImGui::PopStyleColor();
 
-            ImGui::TextColored(ImVec4(0.58f, 0.63f, 0.72f, 1.00f), "Volume: NVMe_Data (1.0 TB) • Sector 4096B");
+            ImGui::TextColored(ImVec4(0.58f, 0.63f, 0.72f, 1.00f), "Volume: %s (%s) • Sector %s", vol_name.c_str(), vol_cap.c_str(), vol_sect.c_str());
 
             ImGui::Dummy(ImVec2(0.0f, 14.0f * dpi_scale));
 
@@ -131,9 +135,6 @@ void RenderSentryWindow() {
             if (ImGui::Button(show_password ? "Hide" : "Show", ImVec2(toggle_btn_width, 0.0f)))
             {
                 show_password = !show_password;
-                RenderNotificationPrompt(isDia,1,true, "Unlock Failed", "Invalid passphrase or corrupted header.", [&]() {
-                    
-                });
             }
             ImGui::PopStyleColor(3);
 
@@ -154,11 +155,9 @@ void RenderSentryWindow() {
                 }
                 else
                 {
-                    // Replace with your real key derivation & mount logic
                     status_message = "Deriving Argon2id key & verifying header...";
                     status_is_error = false;
                     debug_logs.push_back("[AUTH] Attempting header decryption with Argon2id...");
-                    // Securely wipe buffer after use if needed: SecureZeroMemory(password, sizeof(password));
                 }
             }
             ImGui::PopStyleColor(3);
@@ -183,28 +182,26 @@ void RenderSentryWindow() {
         ImGui::PopStyleVar(3);
         ImGui::PopStyleColor(2);
 
-        // --- 3. Floating Debug Toggle Pill (Bottom-Right) ---
         float toggle_w = 125.0f * dpi_scale;
         float toggle_h = 26.0f * dpi_scale;
         float margin = 12.0f * dpi_scale;
 
         ImGui::SetCursorPos(ImVec2(
             win_width - toggle_w - margin,
-            win_height - debug_pane_height - toggle_h - margin
+            win_height - toggle_h - margin - (show_debug_pane ? debug_pane_height : 45)
         ));
 
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.13f, 0.14f, 0.18f, 0.95f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.19f, 0.21f, 0.26f, 1.00f));
         ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 5.0f * dpi_scale);
 
-        if (ImGui::Button(show_debug_pane ? "Hide Debug v" : "Debug Log ^", ImVec2(toggle_w, toggle_h)))
+        if (ImGui::Button(show_debug_pane ? "Hide Debug" : "Debug Log", ImVec2(toggle_w, toggle_h)))
         {
             show_debug_pane = !show_debug_pane;
         }
         ImGui::PopStyleVar();
         ImGui::PopStyleColor(2);
 
-        // --- 4. Collapsible Bottom Debugging Pane ---
         if (show_debug_pane)
         {
             ImGui::SetCursorPos(ImVec2(0.0f, win_height - debug_pane_height));
