@@ -93,7 +93,20 @@
     <FilesToPackage Include="$(TargetPath)" />
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="Crypto.cpp" />
+    <ClCompile Include="DiskIO.cpp" />
     <ClCompile Include="driver.cpp" />
+    <ClCompile Include="Helper.cpp" />
+    <ClCompile Include="IoCtl.cpp" />
+    <ClCompile Include="Pnp.cpp" />
+    <ClCompile Include="Pnp.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="Crypto.h" />
+    <ClInclude Include="DiskIO.h" />
+    <ClInclude Include="Driver.h" />
+    <ClInclude Include="Helper.h" />
+    <ClInclude Include="Ioctl.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
