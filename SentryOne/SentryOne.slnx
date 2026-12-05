@@ -5,6 +5,7 @@
   </Configurations>
   <Folder Name="/Solution Items/">
     <File Path="ReadMe.md" />
+    <File Path="shared.h" />
   </Folder>
   <Project Path="SentryDrv/SentryDrv.vcxproj">
     <Deploy />
