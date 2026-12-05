@@ -4,12 +4,14 @@
 #include <string>
 #include <vector>
 #include <functional>
+#include <dwmapi.h>
 
 #include "imgui.h"
 #include "backends/imgui_impl_win32.h"
 #include "backends/imgui_impl_dx11.h"
 
 #pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dwmapi.lib")
 
 // DirectX 11 globals
 static ID3D11Device* g_pd3dDevice = nullptr;
@@ -266,6 +268,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
         WS_OVERLAPPEDWINDOW & ~WS_THICKFRAME & ~WS_MAXIMIZEBOX, 100, 100, win_width, win_height,
         nullptr, nullptr, wc.hInstance, nullptr
     );
+
+    COLORREF captionColor = RGB(30, 30, 30);
+    DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &captionColor, sizeof(captionColor));
+
+    // Set title bar text color
+    COLORREF textColor = RGB(255, 255, 255);
+    DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, &textColor, sizeof(textColor));
 
     if (!CreateDeviceD3D(hwnd))
     {
