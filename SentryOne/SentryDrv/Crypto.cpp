@@ -1,7 +1,7 @@
 #include "Crypto.h"
 
 
-static VOID GenerateRandomBytes(_Out_writes_bytes_(Len) PUCHAR Buffer, _In_ ULONG Len)
+ VOID GenerateRandomBytes(_Out_writes_bytes_(Len) PUCHAR Buffer, _In_ ULONG Len)
 {
     LARGE_INTEGER tick;
     KeQueryTickCount(&tick);
@@ -12,7 +12,7 @@ static VOID GenerateRandomBytes(_Out_writes_bytes_(Len) PUCHAR Buffer, _In_ ULON
     }
 }
 
-static ULONG ComputeKeyHash(_In_reads_bytes_(XORFVE_KEY_SIZE) const UCHAR* Key)
+ ULONG ComputeKeyHash(_In_reads_bytes_(XORFVE_KEY_SIZE) const UCHAR* Key)
 {
     ULONG hash = 2166136261u;
     for (ULONG i = 0; i < XORFVE_KEY_SIZE; i++) {
@@ -22,7 +22,7 @@ static ULONG ComputeKeyHash(_In_reads_bytes_(XORFVE_KEY_SIZE) const UCHAR* Key)
     return hash;
 }
 
-static VOID XorTransformBuffer(
+ VOID XorTransformBuffer(
     _Inout_updates_bytes_(Length) PUCHAR Buffer,
     _In_ ULONG Length,
     _In_ ULONGLONG ByteOffset,

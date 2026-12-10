@@ -1,6 +1,7 @@
-#pragma once
+#ifndef _DRIVER_H_
+#define _DRIVER_H_
 
-#include <ntddk.h>
+
 #include <ntifs.h>
 #include <wdmsec.h>
 #include <ntstrsafe.h>
@@ -9,17 +10,17 @@
 #include "../shared.h"
 
 
-extern PDEVICE_OBJECT g_ControlDevice = NULL;
+extern PDEVICE_OBJECT g_ControlDevice;
 extern LIST_ENTRY     g_VolumeList;
 extern KSPIN_LOCK     g_VolumeListLock;
-extern LONG           g_NextVolumeId = 1;
+extern LONG           g_NextVolumeId;
 
 extern UCHAR          g_BootKeyCookie[XORFVE_KEY_SIZE];
 
 extern KSPIN_LOCK     g_NonceLock;
-extern ULONGLONG      g_ActiveSessionId = 0;
+extern ULONGLONG      g_ActiveSessionId;
 extern UCHAR          g_ActiveNonce[XORFVE_KEY_SIZE];
-extern BOOLEAN        g_NonceValid = FALSE;
+extern BOOLEAN        g_NonceValid;
 
 #define XORFVE_POOL_TAG      'evFX'
 #define XORFVE_KEY_SIZE             32
@@ -33,12 +34,6 @@ extern BOOLEAN        g_NonceValid = FALSE;
 #define XORFVE_HEADER_SIZE   4096
 #define XORFVE_HEADER_MAGIC  0x3130455646524F58ULL // "XORFVE01" (little-endian)
 #define XORFVE_HEADER_VER    1
-
-typedef enum _XORFVE_VOLUME_STATE {
-    XorFveStateUnprotected = 0, // Plaintext passthrough (no encryption)
-    XorFveStateProtectedUnlocked = 1, // Key loaded in kernel; transparent XOR on R/W
-    XorFveStateProtectedLocked = 2  // Key scrubbed; R/W IRPs rejected with ACCESS_DENIED
-} XORFVE_VOLUME_STATE;
 
 #pragma pack(push, 1)
 typedef struct _XORFVE_DISK_HEADER {
@@ -89,3 +84,6 @@ typedef struct _WRITE_SHADOW_CONTEXT {
     PMDL  ShadowMdl;
     PVOID ShadowBuffer;
 } WRITE_SHADOW_CONTEXT, * PWRITE_SHADOW_CONTEXT;
+
+
+#endif

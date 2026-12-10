@@ -20,7 +20,7 @@ BOOLEAN        g_NonceValid = FALSE;
 
 
 
-static VOID DriverUnload(_In_ PDRIVER_OBJECT DriverObject)
+ VOID DriverUnload(_In_ PDRIVER_OBJECT DriverObject)
 {
     UNREFERENCED_PARAMETER(DriverObject);
 

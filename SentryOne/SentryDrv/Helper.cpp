@@ -1,7 +1,7 @@
 #include "Helper.h"
 
 
-static PVOLUME_FILTER_EXTENSION FindVolumeById(_In_ ULONG VolumeId)
+ PVOLUME_FILTER_EXTENSION FindVolumeById(_In_ ULONG VolumeId)
 {
     KIRQL oldIrql;
     PVOLUME_FILTER_EXTENSION found = NULL;
@@ -19,7 +19,7 @@ static PVOLUME_FILTER_EXTENSION FindVolumeById(_In_ ULONG VolumeId)
     return found;
 }
 
-static VOID ProbeOnDiskHeader(_In_ PVOLUME_FILTER_EXTENSION VolExt)
+ VOID ProbeOnDiskHeader(_In_ PVOLUME_FILTER_EXTENSION VolExt)
 {
     if (VolExt->HeaderProbed) {
         return;
@@ -63,7 +63,7 @@ static VOID ProbeOnDiskHeader(_In_ PVOLUME_FILTER_EXTENSION VolExt)
     ExFreePoolWithTag(hdr, XORFVE_POOL_TAG);
 }
 
-static NTSTATUS SyncLowerVolumeIo(
+ NTSTATUS SyncLowerVolumeIo(
     _In_ PDEVICE_OBJECT LowerDevice,
     _In_ ULONG MajorFunction, // IRP_MJ_READ or IRP_MJ_WRITE
     _Inout_updates_bytes_(Length) PVOID Buffer,

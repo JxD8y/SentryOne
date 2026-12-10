@@ -1,7 +1,7 @@
 #include "Pnp.h"
 
 
-static NTSTATUS DispatchPnp(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
+ NTSTATUS DispatchPnp(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 {
     PCONTROL_DEVICE_EXTENSION ctrlExt = (PCONTROL_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
     if (ctrlExt->Type == DevTypeControl) {
@@ -87,7 +87,7 @@ static NTSTATUS DispatchPnp(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
     }
 }
 
-static NTSTATUS PnpStartCompletionRoutine(
+ NTSTATUS PnpStartCompletionRoutine(
     _In_ PDEVICE_OBJECT DeviceObject,
     _In_ PIRP Irp,
     _In_ PVOID Context
@@ -101,43 +101,7 @@ static NTSTATUS PnpStartCompletionRoutine(
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
-static NTSTATUS SyncLowerVolumeIo(
-    _In_ PDEVICE_OBJECT LowerDevice,
-    _In_ ULONG MajorFunction, // IRP_MJ_READ or IRP_MJ_WRITE
-    _Inout_updates_bytes_(Length) PVOID Buffer,
-    _In_ ULONG Length,
-    _In_ ULONGLONG PhysicalOffset
-)
-{
-    KEVENT event;
-    IO_STATUS_BLOCK iosb = { 0 };
-    LARGE_INTEGER offset;
-    offset.QuadPart = (LONGLONG)PhysicalOffset;
-
-    KeInitializeEvent(&event, NotificationEvent, FALSE);
-
-    PIRP irp = IoBuildSynchronousFsdRequest(
-        MajorFunction,
-        LowerDevice,
-        Buffer,
-        Length,
-        &offset,
-        &event,
-        &iosb
-    );
-    if (irp == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    NTSTATUS status = IoCallDriver(LowerDevice, irp);
-    if (status == STATUS_PENDING) {
-        KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
-        status = iosb.Status;
-    }
-    return status;
-}
-
-static NTSTATUS AddDevice(_In_ PDRIVER_OBJECT DriverObject, _In_ PDEVICE_OBJECT PhysicalDeviceObject)
+NTSTATUS AddDevice(_In_ PDRIVER_OBJECT DriverObject, _In_ PDEVICE_OBJECT PhysicalDeviceObject)
 {
     PDEVICE_OBJECT filterDo = NULL;
     NTSTATUS status = IoCreateDevice(

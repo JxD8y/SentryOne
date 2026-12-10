@@ -1,7 +1,7 @@
 #pragma once
 #include "Ioctl.h"
 
-static NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
+ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 {
     PCONTROL_DEVICE_EXTENSION ctrlExt = (PCONTROL_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
 
@@ -286,7 +286,7 @@ static NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
     return status;
 }
 
-static NTSTATUS DispatchPassThrough(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
+ NTSTATUS DispatchPassThrough(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 {
     PCONTROL_DEVICE_EXTENSION ext = (PCONTROL_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
     if (ext->Type == DevTypeControl) {
@@ -300,7 +300,7 @@ static NTSTATUS DispatchPassThrough(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP 
     return IoCallDriver(volExt->LowerDeviceObject, Irp);
 }
 
-static NTSTATUS DispatchCreateClose(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
+ NTSTATUS DispatchCreateClose(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 {
     PCONTROL_DEVICE_EXTENSION ext = (PCONTROL_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
     if (ext->Type == DevTypeControl) {
@@ -313,7 +313,7 @@ static NTSTATUS DispatchCreateClose(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP 
     IoSkipCurrentIrpStackLocation(Irp);
     return IoCallDriver(volExt->LowerDeviceObject, Irp);
 }
-static NTSTATUS VolumeLengthCompletionRoutine(
+ NTSTATUS VolumeLengthCompletionRoutine(
     _In_ PDEVICE_OBJECT DeviceObject,
     _In_ PIRP Irp,
     _In_reads_opt_(_Inexpressible_("varies")) PVOID Context
@@ -355,5 +355,34 @@ static NTSTATUS VolumeLengthCompletionRoutine(
 
 
 }
+
+NTSTATUS UnmaskAndConsumeSessionKey(
+     _In_ PXORFVE_KEY_REQUEST Req,
+     _Out_writes_bytes_(XORFVE_KEY_SIZE) PUCHAR OutPlainKey
+ )
+ {
+     KIRQL oldIrql;
+     NTSTATUS status = STATUS_ACCESS_DENIED;
+
+     KeAcquireSpinLock(&g_NonceLock, &oldIrql);
+     if (g_NonceValid && Req->SessionId == g_ActiveSessionId) {
+         for (ULONG i = 0; i < XORFVE_KEY_SIZE; i++) {
+             OutPlainKey[i] = Req->MaskedKey[i] ^ g_ActiveNonce[i];
+         }
+         RtlSecureZeroMemory(g_ActiveNonce, sizeof(g_ActiveNonce));
+         g_NonceValid = FALSE;
+         status = STATUS_SUCCESS;
+     }
+     KeReleaseSpinLock(&g_NonceLock, oldIrql);
+
+     if (NT_SUCCESS(status)) {
+         if (ComputeKeyHash(OutPlainKey) != Req->KeyCheckHash) {
+             RtlSecureZeroMemory(OutPlainKey, XORFVE_KEY_SIZE);
+             status = STATUS_DATA_ERROR;
+         }
+     }
+
+     return status;
+ }
 
 
