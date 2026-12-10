@@ -1,33 +1,22 @@
-#include <ntifs.h>
-#include <wdmsec.h>
-#include <ntstrsafe.h>
-#include <ntddvol.h>
-#include <ntdddisk.h>
-
 #include "Driver.h"
 #include "Ioctl.h"
 #include "Crypto.h"
 #include "DiskIO.h"
 #include "Helper.h"
 #include "Pnp.h"
-#include "../shared.h"
 
 
+PDEVICE_OBJECT g_ControlDevice = NULL;
+LIST_ENTRY     g_VolumeList;
+KSPIN_LOCK     g_VolumeListLock;
+LONG           g_NextVolumeId = 1;
 
-// Global driver state
-static PDEVICE_OBJECT g_ControlDevice = NULL;
-static LIST_ENTRY     g_VolumeList;
-static KSPIN_LOCK     g_VolumeListLock;
-static LONG           g_NextVolumeId = 1;
+UCHAR          g_BootKeyCookie[XORFVE_KEY_SIZE];
 
-// Per-boot random cookie used to obfuscate keys at rest in kernel RAM
-static UCHAR          g_BootKeyCookie[XORFVE_KEY_SIZE];
-
-// Single-slot ephemeral session nonce for key transport
-static KSPIN_LOCK     g_NonceLock;
-static ULONGLONG      g_ActiveSessionId = 0;
-static UCHAR          g_ActiveNonce[XORFVE_KEY_SIZE];
-static BOOLEAN        g_NonceValid = FALSE;
+KSPIN_LOCK     g_NonceLock;
+ULONGLONG      g_ActiveSessionId = 0;
+UCHAR          g_ActiveNonce[XORFVE_KEY_SIZE];
+BOOLEAN        g_NonceValid = FALSE;
 
 
 

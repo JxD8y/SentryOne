@@ -219,3 +219,26 @@ static NTSTATUS WriteOnDiskHeader(
     ExFreePoolWithTag(hdr, XORFVE_POOL_TAG);
     return status;
 }
+
+static BOOLEAN TryGetVolumePlainKey(
+    _In_ PVOLUME_FILTER_EXTENSION VolExt,
+    _Out_writes_bytes_(XORFVE_KEY_SIZE) PUCHAR OutPlainKey,
+    _Out_ XORFVE_VOLUME_STATE* OutState
+)
+{
+    KIRQL oldIrql;
+    BOOLEAN gotKey = FALSE;
+
+    KeAcquireSpinLock(&VolExt->StateLock, &oldIrql);
+    *OutState = VolExt->State;
+
+    if (VolExt->State == XorFveStateProtectedUnlocked && VolExt->HasKey) {
+        for (ULONG i = 0; i < XORFVE_KEY_SIZE; i++) {
+            OutPlainKey[i] = VolExt->ObfuscatedKey[i] ^ g_BootKeyCookie[i];
+        }
+        gotKey = TRUE;
+    }
+    KeReleaseSpinLock(&VolExt->StateLock, oldIrql);
+
+    return gotKey;
+}

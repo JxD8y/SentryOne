@@ -2,6 +2,7 @@
 
 #include <ntddk.h>
 #include "Driver.h"
+#include "Helper.h"
 
 static NTSTATUS DispatchPnp(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp);
 

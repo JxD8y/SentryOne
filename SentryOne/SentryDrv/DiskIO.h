@@ -1,8 +1,7 @@
 #pragma once
-#pragma once
-
-#include <ntddk.h>
 #include "Driver.h"
+#include "Crypto.h"
+#include "Pnp.h"
 
 static NTSTATUS ReadCompletionRoutine(
     _In_ PDEVICE_OBJECT DeviceObject,
@@ -24,4 +23,10 @@ static NTSTATUS WriteOnDiskHeader(
     _In_ PVOLUME_FILTER_EXTENSION VolExt,
     _In_ BOOLEAN WriteValidHeader,
     _In_ ULONG ExpectedKeyHash
+);
+
+static BOOLEAN TryGetVolumePlainKey(
+    _In_ PVOLUME_FILTER_EXTENSION VolExt,
+    _Out_writes_bytes_(XORFVE_KEY_SIZE) PUCHAR OutPlainKey,
+    _Out_ XORFVE_VOLUME_STATE* OutState
 );

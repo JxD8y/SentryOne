@@ -1,7 +1,25 @@
 #pragma once
 
 #include <ntddk.h>
+#include <ntifs.h>
+#include <wdmsec.h>
+#include <ntstrsafe.h>
+#include <ntddvol.h>
+#include <ntdddisk.h>
+#include "../shared.h"
 
+
+extern PDEVICE_OBJECT g_ControlDevice = NULL;
+extern LIST_ENTRY     g_VolumeList;
+extern KSPIN_LOCK     g_VolumeListLock;
+extern LONG           g_NextVolumeId = 1;
+
+extern UCHAR          g_BootKeyCookie[XORFVE_KEY_SIZE];
+
+extern KSPIN_LOCK     g_NonceLock;
+extern ULONGLONG      g_ActiveSessionId = 0;
+extern UCHAR          g_ActiveNonce[XORFVE_KEY_SIZE];
+extern BOOLEAN        g_NonceValid = FALSE;
 
 #define XORFVE_POOL_TAG      'evFX'
 #define XORFVE_KEY_SIZE             32

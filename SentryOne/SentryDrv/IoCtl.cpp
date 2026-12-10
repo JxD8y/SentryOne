@@ -285,3 +285,75 @@ static NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
     return status;
 }
+
+static NTSTATUS DispatchPassThrough(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
+{
+    PCONTROL_DEVICE_EXTENSION ext = (PCONTROL_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
+    if (ext->Type == DevTypeControl) {
+        Irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+    PVOLUME_FILTER_EXTENSION volExt = (PVOLUME_FILTER_EXTENSION)DeviceObject->DeviceExtension;
+    IoSkipCurrentIrpStackLocation(Irp);
+    return IoCallDriver(volExt->LowerDeviceObject, Irp);
+}
+
+static NTSTATUS DispatchCreateClose(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
+{
+    PCONTROL_DEVICE_EXTENSION ext = (PCONTROL_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
+    if (ext->Type == DevTypeControl) {
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
+    PVOLUME_FILTER_EXTENSION volExt = (PVOLUME_FILTER_EXTENSION)DeviceObject->DeviceExtension;
+    IoSkipCurrentIrpStackLocation(Irp);
+    return IoCallDriver(volExt->LowerDeviceObject, Irp);
+}
+static NTSTATUS VolumeLengthCompletionRoutine(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_ PIRP Irp,
+    _In_reads_opt_(_Inexpressible_("varies")) PVOID Context
+)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+    UNREFERENCED_PARAMETER(Context);
+
+    if (Irp->PendingReturned) {
+        IoMarkIrpPending(Irp);
+    }
+
+    if (NT_SUCCESS(Irp->IoStatus.Status) && Irp->AssociatedIrp.SystemBuffer != NULL) {
+        PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+        ULONG ioctl = irpSp->Parameters.DeviceIoControl.IoControlCode;
+        ULONG_PTR info = Irp->IoStatus.Information;
+
+        if (ioctl == IOCTL_DISK_GET_LENGTH_INFO && info >= sizeof(GET_LENGTH_INFORMATION)) {
+            PGET_LENGTH_INFORMATION lenInfo = (PGET_LENGTH_INFORMATION)Irp->AssociatedIrp.SystemBuffer;
+            if (lenInfo->Length.QuadPart > XORFVE_HEADER_SIZE) {
+                lenInfo->Length.QuadPart -= XORFVE_HEADER_SIZE;
+            }
+        }
+        else if (ioctl == IOCTL_DISK_GET_PARTITION_INFO_EX && info >= sizeof(PARTITION_INFORMATION_EX)) {
+            PPARTITION_INFORMATION_EX partInfo = (PPARTITION_INFORMATION_EX)Irp->AssociatedIrp.SystemBuffer;
+            if (partInfo->PartitionLength.QuadPart > XORFVE_HEADER_SIZE) {
+                partInfo->PartitionLength.QuadPart -= XORFVE_HEADER_SIZE;
+            }
+        }
+        else if (ioctl == IOCTL_DISK_GET_PARTITION_INFO && info >= sizeof(PARTITION_INFORMATION)) {
+            PPARTITION_INFORMATION partInfo = (PPARTITION_INFORMATION)Irp->AssociatedIrp.SystemBuffer;
+            if (partInfo->PartitionLength.QuadPart > XORFVE_HEADER_SIZE) {
+                partInfo->PartitionLength.QuadPart -= XORFVE_HEADER_SIZE;
+            }
+        }
+    }
+
+    return STATUS_SUCCESS;
+
+
+}
+
+
