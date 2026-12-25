@@ -7,6 +7,7 @@
 #include <ntstrsafe.h>
 #include <ntddvol.h>
 #include <ntdddisk.h>
+#include <bcrypt.h>
 #include "../shared.h"
 
 
@@ -15,34 +16,44 @@ extern LIST_ENTRY     g_VolumeList;
 extern KSPIN_LOCK     g_VolumeListLock;
 extern LONG           g_NextVolumeId;
 
-extern UCHAR          g_BootKeyCookie[XORFVE_KEY_SIZE];
-
 extern KSPIN_LOCK     g_NonceLock;
 extern ULONGLONG      g_ActiveSessionId;
-extern UCHAR          g_ActiveNonce[XORFVE_KEY_SIZE];
+extern UCHAR          g_ActiveNonce[SENTRYONE_NONCE_SIZE];
 extern BOOLEAN        g_NonceValid;
 
-#define XORFVE_POOL_TAG      'evFX'
-#define XORFVE_KEY_SIZE             32
-#define XORFVE_MAX_VOLUMES          32
-#define XORFVE_VOL_NAME_LEN         64
-
-// Custom device type for our control IOCTLs (values >= 0x8000 are vendor-defined)
-#define FILE_DEVICE_XORFVE          0x8000
+#define SENTRYONE_POOL_TAG              '1rtS'
 
 // 4KB header size (sector-aligned for both 512B and 4KB-native disks)
-#define XORFVE_HEADER_SIZE   4096
-#define XORFVE_HEADER_MAGIC  0x3130455646524F58ULL // "XORFVE01" (little-endian)
-#define XORFVE_HEADER_VER    1
+#define SENTRYONE_HEADER_SIZE           4096
+#define SENTRYONE_SECTOR_SIZE           512
+#define SENTRYONE_HEADER_MAGIC          0x31305952544E4553ULL // "SENTRY01" (little-endian)
+#define SENTRYONE_HEADER_VER            2
+#define SENTRYONE_SALT_SIZE             32
+#define SENTRYONE_KEY_VERIFIER_SIZE     32
+#define SENTRYONE_PBKDF2_ITERATIONS     100000
+#define SENTRYONE_MAX_PBKDF2_ITERATIONS 10000000
 
 #pragma pack(push, 1)
-typedef struct _XORFVE_DISK_HEADER {
-    ULONGLONG Magic;           // XORFVE_HEADER_MAGIC
-    ULONG     Version;         // XORFVE_HEADER_VER
-    ULONG     ExpectedKeyHash; // FNV-1a hash of the plaintext key
-    UCHAR     Reserved[XORFVE_HEADER_SIZE - 16];
-} XORFVE_DISK_HEADER, * PXORFVE_DISK_HEADER;
+typedef struct _SENTRYONE_DISK_HEADER {
+    ULONGLONG Magic;                                    // SENTRYONE_HEADER_MAGIC
+    ULONG     Version;                                  // SENTRYONE_HEADER_VER
+    ULONG     KdfIterations;                            // PBKDF2-HMAC-SHA256 iteration count
+    UCHAR     Salt[SENTRYONE_SALT_SIZE];                // Per-volume random salt
+    UCHAR     KeyVerifier[SENTRYONE_KEY_VERIFIER_SIZE]; // Derived verifier tag
+    UCHAR     Reserved[SENTRYONE_HEADER_SIZE - 16 - SENTRYONE_SALT_SIZE - SENTRYONE_KEY_VERIFIER_SIZE];
+} SENTRYONE_DISK_HEADER, * PSENTRYONE_DISK_HEADER;
 #pragma pack(pop)
+
+C_ASSERT(sizeof(SENTRYONE_DISK_HEADER) == SENTRYONE_HEADER_SIZE);
+
+// Ref-counted AES-256-XTS key context safe for concurrent DISPATCH_LEVEL I/O
+typedef struct _SENTRYONE_CRYPTO_KEY {
+    volatile LONG     RefCount;
+    BCRYPT_KEY_HANDLE KeyHandle;
+    PUCHAR            KeyObject;
+    ULONG             KeyObjectSize;
+    PIO_WORKITEM      DestroyWorkItem;
+} SENTRYONE_CRYPTO_KEY, * PSENTRYONE_CRYPTO_KEY;
 
 // Distinguish our Control Device Object (CDO) from attached Volume Filter DOs
 typedef enum _DEVOBJ_TYPE {
@@ -50,33 +61,43 @@ typedef enum _DEVOBJ_TYPE {
     DevTypeVolumeFilter = 2
 } DEVOBJ_TYPE;
 
-// Device Extension for the single Control Device (\Device\XorFveControl)
+// Device Extension for the single Control Device (\Device\SentryOneControl)
 typedef struct _CONTROL_DEVICE_EXTENSION {
     DEVOBJ_TYPE Type;
 } CONTROL_DEVICE_EXTENSION, * PCONTROL_DEVICE_EXTENSION;
 
 // Device Extension for each attached Volume Filter Device Object
 typedef struct _VOLUME_FILTER_EXTENSION {
-    DEVOBJ_TYPE         Type;
-    LIST_ENTRY          ListEntry;         // Linked into global g_VolumeList
-    BOOLEAN             InVolumeList;      // Tracks list membership for safe removal
-    IO_REMOVE_LOCK      RemoveLock;        // Synchronizes PnP removal with active IRPs
-    ULONG               VolumeId;          // Unique ID for user-mode commands
-    PDEVICE_OBJECT      SelfDeviceObject;  // Our filter DO
-    PDEVICE_OBJECT      LowerDeviceObject; // Next driver down (usually volmgr)
-    PDEVICE_OBJECT      PhysicalDeviceObject;
-    WCHAR               DeviceName[XORFVE_VOL_NAME_LEN];
+    DEVOBJ_TYPE            Type;
+    LIST_ENTRY             ListEntry;         // Linked into global g_VolumeList
+    BOOLEAN                InVolumeList;      // Tracks list membership for safe removal
+    IO_REMOVE_LOCK         RemoveLock;        // Synchronizes PnP removal with active IRPs
+    ULONG                  VolumeId;          // Unique ID for user-mode commands
+    PDEVICE_OBJECT         SelfDeviceObject;  // Our filter DO
+    PDEVICE_OBJECT         LowerDeviceObject; // Next driver down (usually volmgr)
+    PDEVICE_OBJECT         PhysicalDeviceObject;
+    WCHAR                  DeviceName[SENTRYONE_VOL_NAME_LEN];
+    WCHAR                  MountPoint[SENTRYONE_MOUNT_POINT_LEN];
+    BOOLEAN                VolumeStarted;
 
-    // Synchronization lock protecting State and ObfuscatedKey.
+    // Synchronization lock protecting State, CryptoKey, and header metadata.
     // Must be a KSPIN_LOCK because IRP_MJ_READ completion routines run at DISPATCH_LEVEL.
-    KSPIN_LOCK          StateLock;
-    XORFVE_VOLUME_STATE State;
+    KSPIN_LOCK             StateLock;
+    SENTRYONE_VOLUME_STATE State;
+    BOOLEAN                TransitionInProgress; // Serializes passive-level state/header transitions
 
-    BOOLEAN             HasKey;
-    UCHAR               ObfuscatedKey[XORFVE_KEY_SIZE];
-    ULONG               ExpectedKeyHash;   // Verifies unlock key matches protect key
-    BOOLEAN HeaderProbed;
+    BOOLEAN                HasKey;
+    PSENTRYONE_CRYPTO_KEY  CryptoKey;
+    ULONG                  KdfIterations;
+    UCHAR                  KeySalt[SENTRYONE_SALT_SIZE];
+    UCHAR                  KeyVerifier[SENTRYONE_KEY_VERIFIER_SIZE];
+    BOOLEAN                HeaderProbed;
 } VOLUME_FILTER_EXTENSION, * PVOLUME_FILTER_EXTENSION;
+
+// Context passed to our IRP_MJ_READ completion routine
+typedef struct _READ_IO_CONTEXT {
+    PSENTRYONE_CRYPTO_KEY CryptoKey;
+} READ_IO_CONTEXT, * PREAD_IO_CONTEXT;
 
 // Context passed to our IRP_MJ_WRITE completion routine
 typedef struct _WRITE_SHADOW_CONTEXT {

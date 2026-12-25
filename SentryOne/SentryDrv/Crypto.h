@@ -1,13 +1,43 @@
 #pragma once
 #include "Driver.h"
 
- VOID GenerateRandomBytes(_Out_writes_bytes_(Len) PUCHAR Buffer, _In_ ULONG Len);
+NTSTATUS CryptoInit(VOID);
+VOID     CryptoCleanup(VOID);
 
- ULONG ComputeKeyHash(_In_reads_bytes_(XORFVE_KEY_SIZE) const UCHAR* Key);
+NTSTATUS GenerateRandomBytes(
+    _Out_writes_bytes_(Len) PUCHAR Buffer,
+    _In_ ULONG Len
+);
 
- VOID XorTransformBuffer(
+NTSTATUS DeriveVolumeKeyAndVerifier(
+    _In_reads_bytes_(PassphraseLen) const UCHAR* Passphrase,
+    _In_ ULONG PassphraseLen,
+    _In_reads_bytes_(SaltLen) const UCHAR* Salt,
+    _In_ ULONG SaltLen,
+    _In_ ULONG Iterations,
+    _Out_writes_bytes_(SENTRYONE_XTS_KEY_SIZE) PUCHAR OutXtsKey,
+    _Out_writes_bytes_(SENTRYONE_KEY_VERIFIER_SIZE) PUCHAR OutVerifier
+);
+
+BOOLEAN ConstantTimeEqual(
+    _In_reads_bytes_(Len) const UCHAR* A,
+    _In_reads_bytes_(Len) const UCHAR* B,
+    _In_ ULONG Len
+);
+
+NTSTATUS CreateCryptoKeyContext(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_reads_bytes_(SENTRYONE_XTS_KEY_SIZE) const UCHAR* XtsKey,
+    _Outptr_ PSENTRYONE_CRYPTO_KEY* OutCtx
+);
+
+VOID ReferenceCryptoKey(_In_ PSENTRYONE_CRYPTO_KEY Ctx);
+VOID ReleaseCryptoKey(_In_opt_ PSENTRYONE_CRYPTO_KEY Ctx);
+
+NTSTATUS XtsTransformBuffer(
+    _In_ PSENTRYONE_CRYPTO_KEY KeyCtx,
     _Inout_updates_bytes_(Length) PUCHAR Buffer,
     _In_ ULONG Length,
     _In_ ULONGLONG ByteOffset,
-    _In_reads_bytes_(XORFVE_KEY_SIZE) const UCHAR* Key
+    _In_ BOOLEAN Encrypt
 );

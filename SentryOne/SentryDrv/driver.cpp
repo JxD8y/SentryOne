@@ -9,13 +9,11 @@
 PDEVICE_OBJECT g_ControlDevice = NULL;
 LIST_ENTRY     g_VolumeList;
 KSPIN_LOCK     g_VolumeListLock;
-LONG           g_NextVolumeId = 1;
-
-UCHAR          g_BootKeyCookie[XORFVE_KEY_SIZE];
+LONG           g_NextVolumeId = 0;
 
 KSPIN_LOCK     g_NonceLock;
 ULONGLONG      g_ActiveSessionId = 0;
-UCHAR          g_ActiveNonce[XORFVE_KEY_SIZE];
+UCHAR          g_ActiveNonce[SENTRYONE_NONCE_SIZE];
 BOOLEAN        g_NonceValid = FALSE;
 
 
@@ -24,14 +22,15 @@ BOOLEAN        g_NonceValid = FALSE;
 {
     UNREFERENCED_PARAMETER(DriverObject);
 
-    RtlSecureZeroMemory(g_BootKeyCookie, sizeof(g_BootKeyCookie));
     RtlSecureZeroMemory(g_ActiveNonce, sizeof(g_ActiveNonce));
 
-    UNICODE_STRING dosName = RTL_CONSTANT_STRING(XORFVE_DOS_DEVICE_NAME);
+    UNICODE_STRING dosName = RTL_CONSTANT_STRING(SENTRYONE_DOS_DEVICE_NAME);
     IoDeleteSymbolicLink(&dosName);
     if (g_ControlDevice) {
         IoDeleteDevice(g_ControlDevice);
     }
+
+    CryptoCleanup();
 }
 
 extern "C" NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
@@ -42,7 +41,8 @@ extern "C" NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_
     KeInitializeSpinLock(&g_VolumeListLock);
     KeInitializeSpinLock(&g_NonceLock);
 
-    GenerateRandomBytes(g_BootKeyCookie, XORFVE_KEY_SIZE);
+    NTSTATUS status = CryptoInit();
+    if (!NT_SUCCESS(status)) return status;
 
     for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++) {
         DriverObject->MajorFunction[i] = DispatchPassThrough;
@@ -57,21 +57,24 @@ extern "C" NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_
     DriverObject->DriverExtension->AddDevice = AddDevice;
     DriverObject->DriverUnload = DriverUnload;
 
-    UNICODE_STRING ntName = RTL_CONSTANT_STRING(XORFVE_NT_DEVICE_NAME);
-    UNICODE_STRING dosName = RTL_CONSTANT_STRING(XORFVE_DOS_DEVICE_NAME);
+    UNICODE_STRING ntName = RTL_CONSTANT_STRING(SENTRYONE_NT_DEVICE_NAME);
+    UNICODE_STRING dosName = RTL_CONSTANT_STRING(SENTRYONE_DOS_DEVICE_NAME);
 
-    NTSTATUS status = IoCreateDeviceSecure(
+    status = IoCreateDeviceSecure(
         DriverObject,
         sizeof(CONTROL_DEVICE_EXTENSION),
         &ntName,
-        FILE_DEVICE_XORFVE,
+        FILE_DEVICE_SENTRYONE,
         FILE_DEVICE_SECURE_OPEN,
         FALSE,
         &SDDL_DEVOBJ_SYS_ALL_ADM_ALL,
         NULL,
         &g_ControlDevice
     );
-    if (!NT_SUCCESS(status)) return status;
+    if (!NT_SUCCESS(status)) {
+        CryptoCleanup();
+        return status;
+    }
 
     PCONTROL_DEVICE_EXTENSION ctrlExt = (PCONTROL_DEVICE_EXTENSION)g_ControlDevice->DeviceExtension;
     ctrlExt->Type = DevTypeControl;
@@ -79,6 +82,8 @@ extern "C" NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_
     status = IoCreateSymbolicLink(&dosName, &ntName);
     if (!NT_SUCCESS(status)) {
         IoDeleteDevice(g_ControlDevice);
+        g_ControlDevice = NULL;
+        CryptoCleanup();
         return status;
     }
 

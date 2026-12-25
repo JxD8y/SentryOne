@@ -1,43 +1,78 @@
 #include "DiskIO.h"
 
- NTSTATUS ReadCompletionRoutine(
+static BOOLEAN IsValidProtectedIoRange(
+    _In_ LARGE_INTEGER ByteOffset,
+    _In_ ULONG Length
+)
+{
+    if (ByteOffset.QuadPart < 0) {
+        return FALSE;
+    }
+
+    ULONGLONG offset = (ULONGLONG)ByteOffset.QuadPart;
+    if (offset > MAXULONGLONG - SENTRYONE_HEADER_SIZE) {
+        return FALSE;
+    }
+
+    if ((offset % SENTRYONE_SECTOR_SIZE) != 0 || (Length % SENTRYONE_SECTOR_SIZE) != 0) {
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+NTSTATUS ReadCompletionRoutine(
     _In_ PDEVICE_OBJECT DeviceObject,
     _In_ PIRP Irp,
     _In_reads_opt_(_Inexpressible_("varies")) PVOID Context
 )
 {
-    UNREFERENCED_PARAMETER(Context);
     PVOLUME_FILTER_EXTENSION volExt = (PVOLUME_FILTER_EXTENSION)DeviceObject->DeviceExtension;
+    PREAD_IO_CONTEXT ctx = (PREAD_IO_CONTEXT)Context;
 
     if (Irp->PendingReturned) {
         IoMarkIrpPending(Irp);
     }
 
-    if (NT_SUCCESS(Irp->IoStatus.Status) && Irp->IoStatus.Information > 0 && Irp->MdlAddress != NULL) {
-        UCHAR plainKey[XORFVE_KEY_SIZE];
-        XORFVE_VOLUME_STATE state;
-
-        if (TryGetVolumePlainKey(volExt, plainKey, &state)) {
+    if (NT_SUCCESS(Irp->IoStatus.Status) && Irp->IoStatus.Information > 0 && ctx != NULL && ctx->CryptoKey != NULL) {
+        if (Irp->MdlAddress == NULL) {
+            Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+            Irp->IoStatus.Information = 0;
+        }
+        else {
             PUCHAR dataBuf = (PUCHAR)MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
-            if (dataBuf != NULL) {
+            if (dataBuf == NULL) {
+                Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
+                Irp->IoStatus.Information = 0;
+            }
+            else {
                 // Current stack location still holds the logical ByteOffset
                 PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
                 ULONGLONG logicalOffset = (ULONGLONG)irpSp->Parameters.Read.ByteOffset.QuadPart;
                 ULONG bytesRead = (ULONG)Irp->IoStatus.Information;
 
-                XorTransformBuffer(dataBuf, bytesRead, logicalOffset, plainKey);
+                NTSTATUS decStatus = XtsTransformBuffer(ctx->CryptoKey, dataBuf, bytesRead, logicalOffset, FALSE);
+                if (!NT_SUCCESS(decStatus)) {
+                    Irp->IoStatus.Status = decStatus;
+                    Irp->IoStatus.Information = 0;
+                }
             }
-            RtlSecureZeroMemory(plainKey, sizeof(plainKey));
         }
     }
 
+    if (ctx != NULL) {
+        ReleaseCryptoKey(ctx->CryptoKey);
+        ExFreePoolWithTag(ctx, SENTRYONE_POOL_TAG);
+    }
+
+    IoReleaseRemoveLock(&volExt->RemoveLock, Irp);
     return STATUS_SUCCESS;
 }
 
 // ============================================================================
 // IRP_MJ_READ Dispatch
 // ============================================================================
- NTSTATUS DispatchRead(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
+NTSTATUS DispatchRead(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 {
     PVOLUME_FILTER_EXTENSION volExt = (PVOLUME_FILTER_EXTENSION)DeviceObject->DeviceExtension;
 
@@ -48,41 +83,76 @@
         return STATUS_INVALID_DEVICE_REQUEST;
     }
 
-    KIRQL oldIrql;
-    XORFVE_VOLUME_STATE state;
-    KeAcquireSpinLock(&volExt->StateLock, &oldIrql);
-    state = volExt->State;
-    KeReleaseSpinLock(&volExt->StateLock, oldIrql);
+    NTSTATUS lockStatus = IoAcquireRemoveLock(&volExt->RemoveLock, Irp);
+    if (!NT_SUCCESS(lockStatus)) {
+        Irp->IoStatus.Status = lockStatus;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return lockStatus;
+    }
 
-    if (state == XorFveStateProtectedLocked) {
+    SENTRYONE_VOLUME_STATE state;
+    PSENTRYONE_CRYPTO_KEY keyCtx = AcquireVolumeCryptoKey(volExt, &state);
+
+    if (state == SentryOneStateProtectedLocked) {
+        ReleaseCryptoKey(keyCtx);
         Irp->IoStatus.Status = STATUS_ACCESS_DENIED;
         Irp->IoStatus.Information = 0;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        IoReleaseRemoveLock(&volExt->RemoveLock, Irp);
         return STATUS_ACCESS_DENIED;
     }
 
-    if (state == XorFveStateUnprotected) {
+    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+    ULONG readLen = irpSp->Parameters.Read.Length;
+
+    if (state == SentryOneStateUnprotected || readLen == 0) {
+        ReleaseCryptoKey(keyCtx);
         IoSkipCurrentIrpStackLocation(Irp);
-        return IoCallDriver(volExt->LowerDeviceObject, Irp);
+        NTSTATUS status = IoCallDriver(volExt->LowerDeviceObject, Irp);
+        IoReleaseRemoveLock(&volExt->RemoveLock, Irp);
+        return status;
     }
+
+    if (keyCtx == NULL || Irp->MdlAddress == NULL ||
+        !IsValidProtectedIoRange(irpSp->Parameters.Read.ByteOffset, readLen)) {
+        ReleaseCryptoKey(keyCtx);
+        NTSTATUS failStatus = (keyCtx == NULL) ? STATUS_ACCESS_DENIED : STATUS_INVALID_PARAMETER;
+        Irp->IoStatus.Status = failStatus;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        IoReleaseRemoveLock(&volExt->RemoveLock, Irp);
+        return failStatus;
+    }
+
+    PREAD_IO_CONTEXT ctx = (PREAD_IO_CONTEXT)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(READ_IO_CONTEXT), SENTRYONE_POOL_TAG);
+    if (ctx == NULL) {
+        ReleaseCryptoKey(keyCtx);
+        Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        IoReleaseRemoveLock(&volExt->RemoveLock, Irp);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    ctx->CryptoKey = keyCtx;
 
     // PROTECTED_UNLOCKED: Shift physical read offset past the 4KB header
     IoCopyCurrentIrpStackLocationToNext(Irp);
     PIO_STACK_LOCATION nextSp = IoGetNextIrpStackLocation(Irp);
-    nextSp->Parameters.Read.ByteOffset.QuadPart += XORFVE_HEADER_SIZE;
+    nextSp->Parameters.Read.ByteOffset.QuadPart += SENTRYONE_HEADER_SIZE;
 
-    IoSetCompletionRoutine(Irp, ReadCompletionRoutine, NULL, TRUE, TRUE, TRUE);
+    IoSetCompletionRoutine(Irp, ReadCompletionRoutine, ctx, TRUE, TRUE, TRUE);
     return IoCallDriver(volExt->LowerDeviceObject, Irp);
 }
 
-
- NTSTATUS WriteCompletionRoutine(
+NTSTATUS WriteCompletionRoutine(
     _In_ PDEVICE_OBJECT DeviceObject,
     _In_ PIRP Irp,
     _In_ PVOID Context
 )
 {
-    UNREFERENCED_PARAMETER(DeviceObject);
+    PVOLUME_FILTER_EXTENSION volExt = (PVOLUME_FILTER_EXTENSION)DeviceObject->DeviceExtension;
     PWRITE_SHADOW_CONTEXT ctx = (PWRITE_SHADOW_CONTEXT)Context;
 
     if (Irp->PendingReturned) {
@@ -92,17 +162,18 @@
     if (ctx != NULL) {
         Irp->MdlAddress = ctx->OriginalMdl;
         IoFreeMdl(ctx->ShadowMdl);
-        ExFreePoolWithTag(ctx->ShadowBuffer, XORFVE_POOL_TAG);
-        ExFreePoolWithTag(ctx, XORFVE_POOL_TAG);
+        ExFreePoolWithTag(ctx->ShadowBuffer, SENTRYONE_POOL_TAG);
+        ExFreePoolWithTag(ctx, SENTRYONE_POOL_TAG);
     }
 
+    IoReleaseRemoveLock(&volExt->RemoveLock, Irp);
     return STATUS_SUCCESS;
 }
 
 // ============================================================================
 // IRP_MJ_WRITE Dispatch
 // ============================================================================
- NTSTATUS DispatchWrite(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
+NTSTATUS DispatchWrite(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 {
     PVOLUME_FILTER_EXTENSION volExt = (PVOLUME_FILTER_EXTENSION)DeviceObject->DeviceExtension;
 
@@ -113,58 +184,82 @@
         return STATUS_INVALID_DEVICE_REQUEST;
     }
 
-    UCHAR plainKey[XORFVE_KEY_SIZE];
-    XORFVE_VOLUME_STATE state;
-    BOOLEAN hasKey = TryGetVolumePlainKey(volExt, plainKey, &state);
+    NTSTATUS lockStatus = IoAcquireRemoveLock(&volExt->RemoveLock, Irp);
+    if (!NT_SUCCESS(lockStatus)) {
+        Irp->IoStatus.Status = lockStatus;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return lockStatus;
+    }
 
-    if (state == XorFveStateProtectedLocked) {
-        RtlSecureZeroMemory(plainKey, sizeof(plainKey));
+    SENTRYONE_VOLUME_STATE state;
+    PSENTRYONE_CRYPTO_KEY keyCtx = AcquireVolumeCryptoKey(volExt, &state);
+
+    if (state == SentryOneStateProtectedLocked) {
+        ReleaseCryptoKey(keyCtx);
         Irp->IoStatus.Status = STATUS_ACCESS_DENIED;
         Irp->IoStatus.Information = 0;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        IoReleaseRemoveLock(&volExt->RemoveLock, Irp);
         return STATUS_ACCESS_DENIED;
     }
 
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
     ULONG writeLen = irpSp->Parameters.Write.Length;
-    if (!hasKey || writeLen == 0 || Irp->MdlAddress == NULL) {
-        RtlSecureZeroMemory(plainKey, sizeof(plainKey));
+    if (state == SentryOneStateUnprotected || writeLen == 0) {
+        ReleaseCryptoKey(keyCtx);
         IoSkipCurrentIrpStackLocation(Irp);
-        return IoCallDriver(volExt->LowerDeviceObject, Irp);
+        NTSTATUS status = IoCallDriver(volExt->LowerDeviceObject, Irp);
+        IoReleaseRemoveLock(&volExt->RemoveLock, Irp);
+        return status;
+    }
+
+    if (keyCtx == NULL || Irp->MdlAddress == NULL ||
+        !IsValidProtectedIoRange(irpSp->Parameters.Write.ByteOffset, writeLen)) {
+        ReleaseCryptoKey(keyCtx);
+        NTSTATUS failStatus = (keyCtx == NULL) ? STATUS_ACCESS_DENIED : STATUS_INVALID_PARAMETER;
+        Irp->IoStatus.Status = failStatus;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        IoReleaseRemoveLock(&volExt->RemoveLock, Irp);
+        return failStatus;
     }
 
     PUCHAR srcBuf = (PUCHAR)MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
     if (srcBuf == NULL) {
-        RtlSecureZeroMemory(plainKey, sizeof(plainKey));
+        ReleaseCryptoKey(keyCtx);
         Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
         Irp->IoStatus.Information = 0;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        IoReleaseRemoveLock(&volExt->RemoveLock, Irp);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     PWRITE_SHADOW_CONTEXT ctx = (PWRITE_SHADOW_CONTEXT)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, sizeof(WRITE_SHADOW_CONTEXT), XORFVE_POOL_TAG);
+        POOL_FLAG_NON_PAGED, sizeof(WRITE_SHADOW_CONTEXT), SENTRYONE_POOL_TAG);
     PUCHAR shadowBuf = (PUCHAR)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, writeLen, XORFVE_POOL_TAG);
+        POOL_FLAG_NON_PAGED, writeLen, SENTRYONE_POOL_TAG);
 
     if (ctx == NULL || shadowBuf == NULL) {
-        if (ctx) ExFreePoolWithTag(ctx, XORFVE_POOL_TAG);
-        if (shadowBuf) ExFreePoolWithTag(shadowBuf, XORFVE_POOL_TAG);
-        RtlSecureZeroMemory(plainKey, sizeof(plainKey));
+        if (ctx) ExFreePoolWithTag(ctx, SENTRYONE_POOL_TAG);
+        if (shadowBuf) ExFreePoolWithTag(shadowBuf, SENTRYONE_POOL_TAG);
+        ReleaseCryptoKey(keyCtx);
         Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
         Irp->IoStatus.Information = 0;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        IoReleaseRemoveLock(&volExt->RemoveLock, Irp);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     PMDL shadowMdl = IoAllocateMdl(shadowBuf, writeLen, FALSE, FALSE, NULL);
     if (shadowMdl == NULL) {
-        ExFreePoolWithTag(shadowBuf, XORFVE_POOL_TAG);
-        ExFreePoolWithTag(ctx, XORFVE_POOL_TAG);
-        RtlSecureZeroMemory(plainKey, sizeof(plainKey));
+        ExFreePoolWithTag(shadowBuf, SENTRYONE_POOL_TAG);
+        ExFreePoolWithTag(ctx, SENTRYONE_POOL_TAG);
+        ReleaseCryptoKey(keyCtx);
         Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
         Irp->IoStatus.Information = 0;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        IoReleaseRemoveLock(&volExt->RemoveLock, Irp);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -172,8 +267,20 @@
 
     RtlCopyMemory(shadowBuf, srcBuf, writeLen);
     ULONGLONG logicalOffset = (ULONGLONG)irpSp->Parameters.Write.ByteOffset.QuadPart;
-    XorTransformBuffer(shadowBuf, writeLen, logicalOffset, plainKey);
-    RtlSecureZeroMemory(plainKey, sizeof(plainKey));
+    NTSTATUS encStatus = XtsTransformBuffer(keyCtx, shadowBuf, writeLen, logicalOffset, TRUE);
+    ReleaseCryptoKey(keyCtx);
+
+    if (!NT_SUCCESS(encStatus)) {
+        RtlSecureZeroMemory(shadowBuf, writeLen);
+        IoFreeMdl(shadowMdl);
+        ExFreePoolWithTag(shadowBuf, SENTRYONE_POOL_TAG);
+        ExFreePoolWithTag(ctx, SENTRYONE_POOL_TAG);
+        Irp->IoStatus.Status = encStatus;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        IoReleaseRemoveLock(&volExt->RemoveLock, Irp);
+        return encStatus;
+    }
 
     ctx->OriginalMdl = Irp->MdlAddress;
     ctx->ShadowMdl = shadowMdl;
@@ -183,62 +290,68 @@
     // Shift physical write offset past the 4KB header
     IoCopyCurrentIrpStackLocationToNext(Irp);
     PIO_STACK_LOCATION nextSp = IoGetNextIrpStackLocation(Irp);
-    nextSp->Parameters.Write.ByteOffset.QuadPart += XORFVE_HEADER_SIZE;
+    nextSp->Parameters.Write.ByteOffset.QuadPart += SENTRYONE_HEADER_SIZE;
 
     IoSetCompletionRoutine(Irp, WriteCompletionRoutine, ctx, TRUE, TRUE, TRUE);
     return IoCallDriver(volExt->LowerDeviceObject, Irp);
 }
 
- NTSTATUS WriteOnDiskHeader(
+NTSTATUS WriteOnDiskHeader(
     _In_ PVOLUME_FILTER_EXTENSION VolExt,
     _In_ BOOLEAN WriteValidHeader,
-    _In_ ULONG ExpectedKeyHash
+    _In_ ULONG KdfIterations,
+    _In_reads_bytes_opt_(SENTRYONE_SALT_SIZE) const UCHAR* Salt,
+    _In_reads_bytes_opt_(SENTRYONE_KEY_VERIFIER_SIZE) const UCHAR* KeyVerifier
 )
 {
-    PXORFVE_DISK_HEADER hdr = (PXORFVE_DISK_HEADER)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, XORFVE_HEADER_SIZE, XORFVE_POOL_TAG);
+    PSENTRYONE_DISK_HEADER hdr = (PSENTRYONE_DISK_HEADER)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, SENTRYONE_HEADER_SIZE, SENTRYONE_POOL_TAG);
     if (hdr == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    RtlZeroMemory(hdr, XORFVE_HEADER_SIZE);
+    RtlZeroMemory(hdr, SENTRYONE_HEADER_SIZE);
     if (WriteValidHeader) {
-        hdr->Magic = XORFVE_HEADER_MAGIC;
-        hdr->Version = XORFVE_HEADER_VER;
-        hdr->ExpectedKeyHash = ExpectedKeyHash;
+        if (Salt == NULL || KeyVerifier == NULL || KdfIterations == 0) {
+            ExFreePoolWithTag(hdr, SENTRYONE_POOL_TAG);
+            return STATUS_INVALID_PARAMETER;
+        }
+        hdr->Magic = SENTRYONE_HEADER_MAGIC;
+        hdr->Version = SENTRYONE_HEADER_VER;
+        hdr->KdfIterations = KdfIterations;
+        RtlCopyMemory(hdr->Salt, Salt, SENTRYONE_SALT_SIZE);
+        RtlCopyMemory(hdr->KeyVerifier, KeyVerifier, SENTRYONE_KEY_VERIFIER_SIZE);
     }
 
     NTSTATUS status = SyncLowerVolumeIo(
         VolExt->LowerDeviceObject,
         IRP_MJ_WRITE,
         hdr,
-        XORFVE_HEADER_SIZE,
+        SENTRYONE_HEADER_SIZE,
         0
     );
 
-    ExFreePoolWithTag(hdr, XORFVE_POOL_TAG);
+    RtlSecureZeroMemory(hdr, SENTRYONE_HEADER_SIZE);
+    ExFreePoolWithTag(hdr, SENTRYONE_POOL_TAG);
     return status;
 }
 
- BOOLEAN TryGetVolumePlainKey(
+PSENTRYONE_CRYPTO_KEY AcquireVolumeCryptoKey(
     _In_ PVOLUME_FILTER_EXTENSION VolExt,
-    _Out_writes_bytes_(XORFVE_KEY_SIZE) PUCHAR OutPlainKey,
-    _Out_ XORFVE_VOLUME_STATE* OutState
+    _Out_ SENTRYONE_VOLUME_STATE* OutState
 )
 {
     KIRQL oldIrql;
-    BOOLEAN gotKey = FALSE;
+    PSENTRYONE_CRYPTO_KEY keyCtx = NULL;
 
     KeAcquireSpinLock(&VolExt->StateLock, &oldIrql);
     *OutState = VolExt->State;
 
-    if (VolExt->State == XorFveStateProtectedUnlocked && VolExt->HasKey) {
-        for (ULONG i = 0; i < XORFVE_KEY_SIZE; i++) {
-            OutPlainKey[i] = VolExt->ObfuscatedKey[i] ^ g_BootKeyCookie[i];
-        }
-        gotKey = TRUE;
+    if (VolExt->State == SentryOneStateProtectedUnlocked && VolExt->HasKey && VolExt->CryptoKey != NULL) {
+        keyCtx = VolExt->CryptoKey;
+        ReferenceCryptoKey(keyCtx);
     }
     KeReleaseSpinLock(&VolExt->StateLock, oldIrql);
 
-    return gotKey;
+    return keyCtx;
 }

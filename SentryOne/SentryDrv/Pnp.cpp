@@ -1,4 +1,5 @@
 #include "Pnp.h"
+#include "Crypto.h"
 
 
  NTSTATUS DispatchPnp(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
@@ -40,6 +41,7 @@
 
         // Now that the volume is started, probe physical offset 0 for our header
         if (NT_SUCCESS(status)) {
+            volExt->VolumeStarted = TRUE;
             ProbeOnDiskHeader(volExt);
         }
 
@@ -59,20 +61,28 @@
         }
         KeReleaseSpinLock(&g_VolumeListLock, oldIrql);
 
-        // 2. Scrub any key material in this volume's extension
+        // 2. Detach active crypto key and scrub metadata
+        PSENTRYONE_CRYPTO_KEY oldKey = NULL;
         KeAcquireSpinLock(&volExt->StateLock, &oldIrql);
-        RtlSecureZeroMemory(volExt->ObfuscatedKey, sizeof(volExt->ObfuscatedKey));
+        oldKey = volExt->CryptoKey;
+        volExt->CryptoKey = NULL;
         volExt->HasKey = FALSE;
+        volExt->KdfIterations = 0;
+        RtlSecureZeroMemory(volExt->KeySalt, sizeof(volExt->KeySalt));
+        RtlSecureZeroMemory(volExt->KeyVerifier, sizeof(volExt->KeyVerifier));
         KeReleaseSpinLock(&volExt->StateLock, oldIrql);
 
         // 3. Wait for all other active IRPs on this device to finish
         IoReleaseRemoveLockAndWait(&volExt->RemoveLock, Irp);
 
-        // 4. Forward IRP_MN_REMOVE_DEVICE down the stack
+        // 4. Destroy key context at PASSIVE_LEVEL once no active I/O can reference it
+        ReleaseCryptoKey(oldKey);
+
+        // 5. Forward IRP_MN_REMOVE_DEVICE down the stack
         IoSkipCurrentIrpStackLocation(Irp);
         status = IoCallDriver(volExt->LowerDeviceObject, Irp);
 
-        // 5. Detach and delete our filter device object
+        // 6. Detach and delete our filter device object
         IoDetachDevice(volExt->LowerDeviceObject);
         IoDeleteDevice(DeviceObject);
         return status;
@@ -122,13 +132,24 @@ NTSTATUS AddDevice(_In_ PDRIVER_OBJECT DriverObject, _In_ PDEVICE_OBJECT Physica
     volExt->SelfDeviceObject = filterDo;
     volExt->PhysicalDeviceObject = PhysicalDeviceObject;
     volExt->VolumeId = (ULONG)InterlockedIncrement(&g_NextVolumeId);
-    volExt->State = XorFveStateUnprotected;
+    volExt->State = SentryOneStateUnprotected;
     KeInitializeSpinLock(&volExt->StateLock);
-    IoInitializeRemoveLock(&volExt->RemoveLock, XORFVE_POOL_TAG, 0, 0);
+    IoInitializeRemoveLock(&volExt->RemoveLock, SENTRYONE_POOL_TAG, 0, 0);
 
     ULONG nameLen = 0;
-    IoGetDeviceProperty(PhysicalDeviceObject, DevicePropertyPhysicalDeviceObjectName,
-        sizeof(volExt->DeviceName), volExt->DeviceName, &nameLen);
+    NTSTATUS propStatus = IoGetDeviceProperty(
+        PhysicalDeviceObject,
+        DevicePropertyPhysicalDeviceObjectName,
+        sizeof(volExt->DeviceName) - sizeof(WCHAR),
+        volExt->DeviceName,
+        &nameLen
+    );
+    if (!NT_SUCCESS(propStatus)) {
+        volExt->DeviceName[0] = L'\0';
+    }
+    else {
+        volExt->DeviceName[SENTRYONE_VOL_NAME_LEN - 1] = L'\0';
+    }
 
     volExt->LowerDeviceObject = IoAttachDeviceToDeviceStack(filterDo, PhysicalDeviceObject);
     if (volExt->LowerDeviceObject == NULL) {

@@ -1,7 +1,7 @@
 #include "Helper.h"
 
 
- PVOLUME_FILTER_EXTENSION FindVolumeById(_In_ ULONG VolumeId)
+ PVOLUME_FILTER_EXTENSION FindVolumeById(_In_ ULONG VolumeId, _In_ PVOID LockTag)
 {
     KIRQL oldIrql;
     PVOLUME_FILTER_EXTENSION found = NULL;
@@ -10,7 +10,9 @@
     for (PLIST_ENTRY entry = g_VolumeList.Flink; entry != &g_VolumeList; entry = entry->Flink) {
         PVOLUME_FILTER_EXTENSION ext = CONTAINING_RECORD(entry, VOLUME_FILTER_EXTENSION, ListEntry);
         if (ext->VolumeId == VolumeId) {
-            found = ext;
+            if (NT_SUCCESS(IoAcquireRemoveLock(&ext->RemoveLock, LockTag))) {
+                found = ext;
+            }
             break;
         }
     }
@@ -21,12 +23,21 @@
 
  VOID ProbeOnDiskHeader(_In_ PVOLUME_FILTER_EXTENSION VolExt)
 {
-    if (VolExt->HeaderProbed) {
+    KIRQL oldIrql;
+    BOOLEAN skipProbe = FALSE;
+
+    KeAcquireSpinLock(&VolExt->StateLock, &oldIrql);
+    if (VolExt->HeaderProbed || VolExt->TransitionInProgress) {
+        skipProbe = TRUE;
+    }
+    KeReleaseSpinLock(&VolExt->StateLock, oldIrql);
+
+    if (skipProbe) {
         return;
     }
 
-    PXORFVE_DISK_HEADER hdr = (PXORFVE_DISK_HEADER)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, XORFVE_HEADER_SIZE, XORFVE_POOL_TAG);
+    PSENTRYONE_DISK_HEADER hdr = (PSENTRYONE_DISK_HEADER)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, SENTRYONE_HEADER_SIZE, SENTRYONE_POOL_TAG);
     if (hdr == NULL) {
         return;
     }
@@ -35,32 +46,84 @@
         VolExt->LowerDeviceObject,
         IRP_MJ_READ,
         hdr,
-        XORFVE_HEADER_SIZE,
+        SENTRYONE_HEADER_SIZE,
         0
     );
 
     if (!NT_SUCCESS(status)) {
-        KdPrint(("XorFve: ProbeOnDiskHeader failed on %ws (status=0x%08X)\n",
+        KdPrint(("SentryOne: ProbeOnDiskHeader failed on %ws (status=0x%08X)\n",
             VolExt->DeviceName, status));
-        ExFreePoolWithTag(hdr, XORFVE_POOL_TAG);
+        ExFreePoolWithTag(hdr, SENTRYONE_POOL_TAG);
         return;
     }
 
-    VolExt->HeaderProbed = TRUE;
+    BOOLEAN detectedLocked = FALSE;
+    KeAcquireSpinLock(&VolExt->StateLock, &oldIrql);
+    if (!VolExt->HeaderProbed && !VolExt->TransitionInProgress && VolExt->State == SentryOneStateUnprotected) {
+        VolExt->HeaderProbed = TRUE;
+        if (hdr->Magic == SENTRYONE_HEADER_MAGIC &&
+            hdr->Version == SENTRYONE_HEADER_VER &&
+            hdr->KdfIterations > 0 &&
+            hdr->KdfIterations <= SENTRYONE_MAX_PBKDF2_ITERATIONS) {
+            VolExt->KdfIterations = hdr->KdfIterations;
+            RtlCopyMemory(VolExt->KeySalt, hdr->Salt, SENTRYONE_SALT_SIZE);
+            RtlCopyMemory(VolExt->KeyVerifier, hdr->KeyVerifier, SENTRYONE_KEY_VERIFIER_SIZE);
+            VolExt->HasKey = FALSE;
+            VolExt->CryptoKey = NULL;
+            VolExt->State = SentryOneStateProtectedLocked;
+            detectedLocked = TRUE;
+        }
+    }
+    KeReleaseSpinLock(&VolExt->StateLock, oldIrql);
 
-    if (hdr->Magic == XORFVE_HEADER_MAGIC && hdr->Version == XORFVE_HEADER_VER) {
-        KIRQL oldIrql;
-        KeAcquireSpinLock(&VolExt->StateLock, &oldIrql);
-        VolExt->ExpectedKeyHash = hdr->ExpectedKeyHash;
-        VolExt->HasKey = FALSE;
-        VolExt->State = XorFveStateProtectedLocked;
-        KeReleaseSpinLock(&VolExt->StateLock, oldIrql);
-
-        KdPrint(("XorFve: Detected protected volume %ws (VolId=%lu) -> LOCKED\n",
+    if (detectedLocked) {
+        KdPrint(("SentryOne: Detected protected volume %ws (VolId=%lu) -> LOCKED\n",
             VolExt->DeviceName, VolExt->VolumeId));
     }
 
-    ExFreePoolWithTag(hdr, XORFVE_POOL_TAG);
+    RtlSecureZeroMemory(hdr, SENTRYONE_HEADER_SIZE);
+    ExFreePoolWithTag(hdr, SENTRYONE_POOL_TAG);
+}
+
+ NTSTATUS QueryVolumeMountPoint(
+    _In_ PVOLUME_FILTER_EXTENSION VolExt,
+    _Out_writes_(OutCch) PWCHAR OutBuf,
+    _In_ ULONG OutCch
+)
+{
+    if (OutBuf == NULL || OutCch == 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    OutBuf[0] = L'\0';
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    if (!VolExt->VolumeStarted || VolExt->PhysicalDeviceObject == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    UNICODE_STRING dosName = { 0 };
+    NTSTATUS status = IoVolumeDeviceToDosName(VolExt->PhysicalDeviceObject, &dosName);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    if (dosName.Buffer != NULL && dosName.Length > 0) {
+        ULONG charCount = dosName.Length / sizeof(WCHAR);
+        status = RtlStringCchCopyNW(OutBuf, OutCch, dosName.Buffer, charCount);
+        if (status == STATUS_BUFFER_OVERFLOW) {
+            OutBuf[OutCch - 1] = L'\0';
+        }
+    }
+
+    if (dosName.Buffer != NULL) {
+        ExFreePool(dosName.Buffer);
+    }
+
+    return status;
 }
 
  NTSTATUS SyncLowerVolumeIo(

@@ -17,7 +17,8 @@
     _In_reads_opt_(_Inexpressible_("varies")) PVOID Context
 );
 
- NTSTATUS UnmaskAndConsumeSessionKey(
-    _In_ PXORFVE_KEY_REQUEST Req,
-    _Out_writes_bytes_(XORFVE_KEY_SIZE) PUCHAR OutPlainKey
+ NTSTATUS UnmaskAndConsumeSessionPassphrase(
+    _In_ PSENTRYONE_KEY_REQUEST Req,
+    _Out_writes_bytes_(SENTRYONE_MAX_PASSPHRASE_LEN) PUCHAR OutPassphrase,
+    _Out_ PULONG OutPassphraseLen
 );
