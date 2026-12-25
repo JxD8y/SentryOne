@@ -3,27 +3,54 @@
 ;
 
 [Version]
-Signature="$WINDOWS NT$"
-Class=System
-ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
-Provider=%ManufacturerName%
-DriverVer=
-CatalogFile=SentryDrv.cat
-PnpLockdown=1
+Signature   = "$WINDOWS NT$"
+Class       = Volume
+ClassGuid   = {71a27cdd-812a-11d0-bec7-08002be2092f}
+Provider    = %ManufacturerName%
+DriverVer   =
+CatalogFile = SentryDrv.cat
+PnpLockdown = 1
 
 [DestinationDirs]
-DefaultDestDir = 13
+DefaultDestDir      = 12 ;; 12: is system32/drivers
+SentryDrv.CopyFiles = 12
 
 [SourceDisksNames]
 1 = %DiskName%,,,""
 
 [SourceDisksFiles]
+SentryDrv.sys = 1,,
 
-[Manufacturer]
-%ManufacturerName%=Standard,NT$ARCH$.10.0...16299 ; %13% support introduced in build 16299
+;;
+;; Default install sections (Class filters use DefaultInstall rather than Manufacturer/Models)
+;;
 
-[Standard.NT$ARCH$.10.0...16299]
+[DefaultInstall.NT$ARCH$]
+OptionDesc = %ServiceDesc%
+CopyFiles  = SentryDrv.CopyFiles
+AddReg     = SentryDrv.AddReg
+
+[DefaultInstall.NT$ARCH$.Services]
+AddService = %ServiceName%,,SentryDrv.Service
+
+[SentryDrv.CopyFiles]
+SentryDrv.sys
+
+[SentryDrv.AddReg]
+; Append "SentryDrv" to the Volume class UpperFilters REG_MULTI_SZ
+HKLM, System\CurrentControlSet\Control\Class\{71a27cdd-812a-11d0-bec7-08002be2092f}, UpperFilters, 0x00010008, %ServiceName%
+
+[SentryDrv.Service]
+DisplayName    = %ServiceName%
+Description    = %ServiceDesc%
+ServiceBinary  = %12%\SentryDrv.sys
+ServiceType    = 1                  ; SERVICE_KERNEL_DRIVER
+StartType      = 0                  ; SERVICE_BOOT_START
+ErrorControl   = 1                  ; SERVICE_ERROR_NORMAL
+LoadOrderGroup = "PnP Filter"
 
 [Strings]
-ManufacturerName="<Your manufacturer name>" ;TODO: Replace with your manufacturer name
-DiskName="SentryDrv Source Disk"
+ManufacturerName = "<Your manufacturer name>" ;TODO: Replace with your manufacturer name
+DiskName         = "SentryDrv Source Disk"
+ServiceName      = "SentryDrv"
+ServiceDesc      = "SentryDrv Upper Volume Filter Driver"
