@@ -1,0 +1,149 @@
+#include "SentryShell.h"
+#include "../DriverClient.h"
+#include <shellapi.h>
+
+static SRWLOCK g_CacheLock = SRWLOCK_INIT;
+static ULONGLONG g_LastRefreshTick = 0;
+static bool g_DriverAvailable = false;
+static SENTRYONE_VOLUME_STATE g_DriveStates[26] = {};
+
+static bool ReadRegistryDriveState(WCHAR driveLetter, SENTRYONE_VOLUME_STATE& outState)
+{
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\SentryOne\\VolumeStates", 0, KEY_READ, &hKey) != ERROR_SUCCESS)
+        return false;
+
+    WCHAR name[2] = { driveLetter, L'\0' };
+    DWORD value = 0;
+    DWORD type = 0;
+    DWORD size = sizeof(value);
+    LONG res = RegQueryValueExW(hKey, name, nullptr, &type, (LPBYTE)&value, &size);
+    RegCloseKey(hKey);
+
+    if (res == ERROR_SUCCESS && type == REG_DWORD && value <= SentryOneStateProtectedLocked)
+    {
+        outState = (SENTRYONE_VOLUME_STATE)value;
+        return true;
+    }
+    return false;
+}
+
+static void RefreshCacheIfNeeded()
+{
+    ULONGLONG now = GetTickCount64();
+    AcquireSRWLockShared(&g_CacheLock);
+    ULONGLONG age = now - g_LastRefreshTick;
+    ULONGLONG ttl = g_DriverAvailable ? 1000 : 2500;
+    bool fresh = (g_LastRefreshTick != 0 && age < ttl);
+    ReleaseSRWLockShared(&g_CacheLock);
+    if (fresh)
+        return;
+
+    AcquireSRWLockExclusive(&g_CacheLock);
+    now = GetTickCount64();
+    ttl = g_DriverAvailable ? 1000 : 2500;
+    if (g_LastRefreshTick == 0 || (now - g_LastRefreshTick) >= ttl)
+    {
+        g_LastRefreshTick = now;
+        for (int i = 0; i < 26; i++)
+            g_DriveStates[i] = SentryOneStateUnprotected;
+
+        SENTRYONE_QUERY_RESPONSE resp = {};
+        DWORD err = ERROR_SUCCESS;
+        if (SentryClient::QueryVolumes(resp, &err))
+        {
+            g_DriverAvailable = true;
+            for (ULONG i = 0; i < resp.Count; i++)
+            {
+                WCHAR colon[3];
+                if (SentryClient::NormalizeDriveColon(resp.Volumes[i].MountPoint, colon))
+                {
+                    int idx = colon[0] - L'A';
+                    if (idx >= 0 && idx < 26)
+                        g_DriveStates[idx] = resp.Volumes[i].State;
+                }
+            }
+        }
+        else
+        {
+            // Explorer runs unelevated while SentryDrv control device requires Admin;
+            // fall back to read-only state cache written by elevated SentryGui.exe.
+            g_DriverAvailable = false;
+            for (int i = 0; i < 26; i++)
+            {
+                SENTRYONE_VOLUME_STATE st = SentryOneStateUnprotected;
+                if (ReadRegistryDriveState((WCHAR)(L'A' + i), st))
+                    g_DriveStates[i] = st;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_CacheLock);
+}
+
+bool IsDriveRootPath(LPCWSTR path, WCHAR outRoot[4])
+{
+    if (!path)
+        return false;
+
+    size_t len = wcslen(path);
+    if (len < 2 || len > 3)
+        return false;
+
+    return SentryClient::NormalizeDriveRoot(path, outRoot);
+}
+
+bool GetCachedDriveState(LPCWSTR path, SENTRYONE_VOLUME_STATE& outState)
+{
+    outState = SentryOneStateUnprotected;
+
+    WCHAR root[4];
+    if (!IsDriveRootPath(path, root))
+        return false;
+
+    int idx = root[0] - L'A';
+    if (idx < 0 || idx >= 26)
+        return false;
+
+    RefreshCacheIfNeeded();
+
+    AcquireSRWLockShared(&g_CacheLock);
+    outState = g_DriveStates[idx];
+    ReleaseSRWLockShared(&g_CacheLock);
+    return true;
+}
+
+bool LaunchSentryGui(LPCWSTR arguments, bool elevate)
+{
+    WCHAR dllPath[MAX_PATH + 1] = {};
+    if (!GetModuleFileNameW(g_hModule, dllPath, MAX_PATH))
+        return false;
+
+    WCHAR* lastSlash = wcsrchr(dllPath, L'\\');
+    if (!lastSlash)
+        return false;
+    *(lastSlash + 1) = L'\0';
+
+    std::wstring exePath = dllPath;
+    exePath += L"SentryGui.exe";
+
+    SHELLEXECUTEINFOW sei = {};
+    sei.cbSize = sizeof(sei);
+    sei.lpVerb = elevate ? L"runas" : L"open";
+    sei.lpFile = exePath.c_str();
+    sei.lpParameters = arguments;
+    sei.lpDirectory = dllPath;
+    sei.nShow = SW_SHOWNORMAL;
+
+    return ShellExecuteExW(&sei) != FALSE;
+}
+
+void OpenDriveNormally(LPCWSTR driveRoot)
+{
+    WCHAR root[4];
+    if (!SentryClient::NormalizeDriveRoot(driveRoot, root))
+        return;
+
+    WCHAR args[32];
+    wsprintfW(args, L"\"%s\"", root);
+    ShellExecuteW(nullptr, L"open", L"explorer.exe", args, nullptr, SW_SHOWNORMAL);
+}

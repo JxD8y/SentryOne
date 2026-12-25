@@ -13,4 +13,7 @@
   <Project Path="SentryGui/SentryGui.vcxproj" Id="85802313-5ff0-4149-a0de-13e10602f490">
     <Platform Project="x64" />
   </Project>
+  <Project Path="SentryGui/SentryShell/SentryShell.vcxproj" Id="b7c4d8e2-91a3-4f5b-8d6e-2a1b3c4d5e6f">
+    <Platform Project="x64" />
+  </Project>
 </Solution>

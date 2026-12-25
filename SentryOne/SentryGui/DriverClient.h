@@ -1,0 +1,33 @@
+#pragma once
+
+#include <windows.h>
+#include <string>
+#include "../shared.h"
+
+namespace SentryClient
+{
+    bool NormalizeDriveRoot(LPCWSTR input, WCHAR outRoot[4]);
+    bool NormalizeDriveColon(LPCWSTR input, WCHAR outColon[3]);
+    std::wstring BuildVolumeWin32Path(const SENTRYONE_VOLUME_INFO& vol);
+
+    HANDLE OpenControlDevice(DWORD desiredAccess);
+
+    bool QueryVolumes(SENTRYONE_QUERY_RESPONSE& outResp, DWORD* outError = nullptr);
+    bool FindVolumeByArg(LPCWSTR arg, SENTRYONE_VOLUME_INFO& outInfo, DWORD* outError = nullptr);
+    bool FindVolumeByDriveRoot(LPCWSTR driveRoot, SENTRYONE_VOLUME_INFO& outInfo, DWORD* outError = nullptr);
+
+    bool ProtectVolume(ULONG volumeId, const char* passphraseUtf8, size_t passphraseLen, DWORD* outError = nullptr);
+    bool UnlockVolume(ULONG volumeId, const char* passphraseUtf8, size_t passphraseLen, DWORD* outError = nullptr);
+    bool LockVolume(ULONG volumeId, DWORD* outError = nullptr);
+    bool UnprotectVolume(ULONG volumeId, DWORD* outError = nullptr);
+
+    bool DismountVolume(const SENTRYONE_VOLUME_INFO& vol, DWORD* outError = nullptr);
+    bool GetVolumeSizeBytes(const SENTRYONE_VOLUME_INFO& vol, ULONGLONG& outBytes, DWORD* outError = nullptr);
+    bool GetVolumeLabelAndFs(LPCWSTR mountPoint, std::wstring& outLabel, std::wstring& outFs);
+
+    void NotifyShellDriveChanged(LPCWSTR mountPoint);
+    void OpenDriveInExplorer(LPCWSTR mountPoint);
+
+    const char* StateToLabel(SENTRYONE_VOLUME_STATE state);
+    std::string FormatWin32Error(DWORD err);
+}
