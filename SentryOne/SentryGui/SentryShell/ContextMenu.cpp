@@ -1,0 +1,215 @@
+#include "SentryShell.h"
+#include <strsafe.h>
+#include <vector>
+
+enum MenuCmdOffset : UINT
+{
+    CmdProtect = 0,
+    CmdUnlock = 1,
+    CmdLock = 2,
+    CmdUnprotect = 3
+};
+
+class CSentryContextMenu final : public IShellExtInit, public IContextMenu
+{
+public:
+    CSentryContextMenu()
+        : m_RefCount(1)
+        , m_State(SentryOneStateUnprotected)
+        , m_HasDrive(false)
+    {
+        m_DriveRoot[0] = L'\0';
+        DllAddRef();
+    }
+
+    ~CSentryContextMenu()
+    {
+        DllRelease();
+    }
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override
+    {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IShellExtInit))
+        {
+            *ppv = static_cast<IShellExtInit*>(this);
+        }
+        else if (IsEqualIID(riid, IID_IContextMenu))
+        {
+            *ppv = static_cast<IContextMenu*>(this);
+        }
+        else
+        {
+            return E_NOINTERFACE;
+        }
+        AddRef();
+        return S_OK;
+    }
+
+    STDMETHODIMP_(ULONG) AddRef() override
+    {
+        return (ULONG)InterlockedIncrement(&m_RefCount);
+    }
+
+    STDMETHODIMP_(ULONG) Release() override
+    {
+        LONG c = InterlockedDecrement(&m_RefCount);
+        if (c == 0) delete this;
+        return (ULONG)c;
+    }
+
+    STDMETHODIMP Initialize(PCIDLIST_ABSOLUTE pidlFolder, IDataObject* pdtobj, HKEY hkeyProgID) override
+    {
+        UNREFERENCED_PARAMETER(pidlFolder);
+        UNREFERENCED_PARAMETER(hkeyProgID);
+        m_HasDrive = false;
+        m_DriveRoot[0] = L'\0';
+        m_CmdMap.clear();
+
+        if (!pdtobj) return E_INVALIDARG;
+
+        FORMATETC fe = { CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+        STGMEDIUM sm = {};
+        HRESULT hr = pdtobj->GetData(&fe, &sm);
+        if (FAILED(hr)) return hr;
+
+        HDROP hDrop = (HDROP)GlobalLock(sm.hGlobal);
+        if (hDrop)
+        {
+            UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+            if (count == 1)
+            {
+                WCHAR path[MAX_PATH + 1] = {};
+                if (DragQueryFileW(hDrop, 0, path, MAX_PATH) > 0)
+                {
+                    if (IsDriveRootPath(path, m_DriveRoot))
+                    {
+                        m_HasDrive = true;
+                        GetCachedDriveState(m_DriveRoot, m_State);
+                    }
+                }
+            }
+            GlobalUnlock(sm.hGlobal);
+        }
+        ReleaseStgMedium(&sm);
+
+        return m_HasDrive ? S_OK : E_FAIL;
+    }
+
+    STDMETHODIMP QueryContextMenu(HMENU hmenu, UINT indexMenu, UINT idCmdFirst, UINT idCmdLast, UINT uFlags) override
+    {
+        UNREFERENCED_PARAMETER(idCmdLast);
+        if (!m_HasDrive || (uFlags & CMF_DEFAULTONLY))
+            return MAKE_HRESULT(SEVERITY_SUCCESS, 0, 0);
+
+        m_CmdMap.clear();
+        UINT nextOffset = 0;
+
+        InsertMenuW(hmenu, indexMenu++, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
+
+        if (m_State == SentryOneStateProtectedLocked)
+        {
+            InsertMenuW(hmenu, indexMenu++, MF_BYPOSITION | MF_STRING, idCmdFirst + nextOffset, L"Unlock Drive with SentryOne...");
+            m_CmdMap.push_back(CmdUnlock);
+            nextOffset++;
+        }
+        else if (m_State == SentryOneStateProtectedUnlocked)
+        {
+            InsertMenuW(hmenu, indexMenu++, MF_BYPOSITION | MF_STRING, idCmdFirst + nextOffset, L"Lock Drive (SentryOne)");
+            m_CmdMap.push_back(CmdLock);
+            nextOffset++;
+
+            InsertMenuW(hmenu, indexMenu++, MF_BYPOSITION | MF_STRING, idCmdFirst + nextOffset, L"Turn Off SentryOne Protection...");
+            m_CmdMap.push_back(CmdUnprotect);
+            nextOffset++;
+        }
+        else
+        {
+            InsertMenuW(hmenu, indexMenu++, MF_BYPOSITION | MF_STRING, idCmdFirst + nextOffset, L"Protect Drive with SentryOne...");
+            m_CmdMap.push_back(CmdProtect);
+            nextOffset++;
+        }
+
+        InsertMenuW(hmenu, indexMenu++, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
+
+        return MAKE_HRESULT(SEVERITY_SUCCESS, 0, (USHORT)nextOffset);
+    }
+
+    STDMETHODIMP InvokeCommand(CMINVOKECOMMANDINFO* pici) override
+    {
+        if (!pici || !m_HasDrive)
+            return E_INVALIDARG;
+
+        if (HIWORD(pici->lpVerb) != 0)
+            return E_FAIL;
+
+        UINT offset = LOWORD(pici->lpVerb);
+        if (offset >= m_CmdMap.size())
+            return E_INVALIDARG;
+
+        WCHAR args[64] = {};
+        switch (m_CmdMap[offset])
+        {
+        case CmdProtect:
+            StringCchPrintfW(args, ARRAYSIZE(args), L"--protect \"%s\"", m_DriveRoot);
+            break;
+        case CmdUnlock:
+            StringCchPrintfW(args, ARRAYSIZE(args), L"--unlock \"%s\"", m_DriveRoot);
+            break;
+        case CmdLock:
+            StringCchPrintfW(args, ARRAYSIZE(args), L"--lock \"%s\"", m_DriveRoot);
+            break;
+        case CmdUnprotect:
+            StringCchPrintfW(args, ARRAYSIZE(args), L"--unprotect \"%s\"", m_DriveRoot);
+            break;
+        default:
+            return E_INVALIDARG;
+        }
+
+        // Launch SentryGui.exe out-of-process so Explorer never loads ImGui/D3D11
+        return LaunchSentryGui(args, true) ? S_OK : E_FAIL;
+    }
+
+    STDMETHODIMP GetCommandString(UINT_PTR idCmd, UINT uType, UINT* pReserved, LPSTR pszName, UINT cchMax) override
+    {
+        UNREFERENCED_PARAMETER(pReserved);
+        if (idCmd >= m_CmdMap.size() || !pszName || cchMax == 0)
+            return E_INVALIDARG;
+
+        if (uType == GCS_HELPTEXTW)
+        {
+            LPCWSTR text = L"Manage volume encryption with SentryOne";
+            switch (m_CmdMap[idCmd])
+            {
+            case CmdProtect:   text = L"Encrypt this volume with SentryOne AES-256-XTS"; break;
+            case CmdUnlock:    text = L"Unlock this SentryOne-protected volume"; break;
+            case CmdLock:      text = L"Lock this volume and scrub its key from kernel memory"; break;
+            case CmdUnprotect: text = L"Remove SentryOne encryption from this volume"; break;
+            }
+            return StringCchCopyW((LPWSTR)pszName, cchMax, text);
+        }
+        return E_NOTIMPL;
+    }
+
+private:
+    volatile LONG              m_RefCount;
+    WCHAR                      m_DriveRoot[4];
+    SENTRYONE_VOLUME_STATE     m_State;
+    bool                       m_HasDrive;
+    std::vector<MenuCmdOffset> m_CmdMap;
+};
+
+HRESULT CreateContextMenuHandler(REFIID riid, void** ppv)
+{
+    if (!ppv) return E_POINTER;
+    *ppv = nullptr;
+
+    CSentryContextMenu* handler = new (std::nothrow) CSentryContextMenu();
+    if (!handler) return E_OUTOFMEMORY;
+
+    HRESULT hr = handler->QueryInterface(riid, ppv);
+    handler->Release();
+    return hr;
+}
