@@ -1,0 +1,490 @@
+#include "DriverClient.h"
+
+#include <winioctl.h>
+#include <shlobj.h>
+#include <shellapi.h>
+#include <cwctype>
+#include <cstring>
+
+#pragma comment(lib, "shell32.lib")
+
+namespace SentryClient
+{
+    bool NormalizeDriveColon(LPCWSTR input, WCHAR outColon[3])
+    {
+        if (!input || !input[0])
+            return false;
+
+        WCHAR ch = input[0];
+        if (!((ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z')))
+            return false;
+
+        if (input[1] == L'\0' ||
+            (input[1] == L':' && (input[2] == L'\0' || input[2] == L'\\' || input[2] == L'/')))
+        {
+            outColon[0] = (WCHAR)towupper(ch);
+            outColon[1] = L':';
+            outColon[2] = L'\0';
+            return true;
+        }
+        return false;
+    }
+
+    bool NormalizeDriveRoot(LPCWSTR input, WCHAR outRoot[4])
+    {
+        WCHAR colon[3];
+        if (!NormalizeDriveColon(input, colon))
+            return false;
+
+        outRoot[0] = colon[0];
+        outRoot[1] = L':';
+        outRoot[2] = L'\\';
+        outRoot[3] = L'\0';
+        return true;
+    }
+
+    std::wstring BuildVolumeWin32Path(const SENTRYONE_VOLUME_INFO& vol)
+    {
+        WCHAR colon[3];
+        if (NormalizeDriveColon(vol.MountPoint, colon))
+        {
+            std::wstring path = L"\\\\.\\";
+            path += colon;
+            return path;
+        }
+
+        if (vol.DeviceName[0] == L'\\')
+        {
+            std::wstring path = L"\\\\?\\GLOBALROOT";
+            path += vol.DeviceName;
+            return path;
+        }
+
+        std::wstring path = L"\\\\?\\GLOBALROOT\\Device\\";
+        path += vol.DeviceName;
+        return path;
+    }
+
+    HANDLE OpenControlDevice(DWORD desiredAccess)
+    {
+        return CreateFileW(
+            SENTRYONE_USER_DEVICE_NAME,
+            desiredAccess,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr
+        );
+    }
+
+    bool QueryVolumes(SENTRYONE_QUERY_RESPONSE& outResp, DWORD* outError)
+    {
+        ZeroMemory(&outResp, sizeof(outResp));
+        if (outError) *outError = ERROR_SUCCESS;
+
+        HANDLE hDev = OpenControlDevice(GENERIC_READ);
+        if (hDev == INVALID_HANDLE_VALUE)
+        {
+            // Retry with READ|WRITE in case security descriptor requires it
+            hDev = OpenControlDevice(GENERIC_READ | GENERIC_WRITE);
+        }
+        if (hDev == INVALID_HANDLE_VALUE)
+        {
+            if (outError) *outError = GetLastError();
+            return false;
+        }
+
+        DWORD bytesReturned = 0;
+        BOOL ok = DeviceIoControl(
+            hDev,
+            IOCTL_SENTRYONE_QUERY_VOLUMES,
+            nullptr, 0,
+            &outResp, sizeof(outResp),
+            &bytesReturned,
+            nullptr
+        );
+        DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+        CloseHandle(hDev);
+
+        if (outError) *outError = err;
+        return ok != FALSE;
+    }
+
+    static bool MatchMountPoint(LPCWSTR volMountPoint, LPCWSTR target)
+    {
+        if (!volMountPoint || !volMountPoint[0] || !target || !target[0])
+            return false;
+
+        WCHAR a[3], b[3];
+        if (NormalizeDriveColon(volMountPoint, a) && NormalizeDriveColon(target, b))
+        {
+            return a[0] == b[0];
+        }
+
+        return _wcsicmp(volMountPoint, target) == 0;
+    }
+
+    bool FindVolumeByDriveRoot(LPCWSTR driveRoot, SENTRYONE_VOLUME_INFO& outInfo, DWORD* outError)
+    {
+        SENTRYONE_QUERY_RESPONSE resp = {};
+        if (!QueryVolumes(resp, outError))
+            return false;
+
+        for (ULONG i = 0; i < resp.Count; i++)
+        {
+            if (MatchMountPoint(resp.Volumes[i].MountPoint, driveRoot))
+            {
+                outInfo = resp.Volumes[i];
+                if (outError) *outError = ERROR_SUCCESS;
+                return true;
+            }
+        }
+
+        if (outError) *outError = ERROR_NOT_FOUND;
+        return false;
+    }
+
+    bool FindVolumeByArg(LPCWSTR arg, SENTRYONE_VOLUME_INFO& outInfo, DWORD* outError)
+    {
+        ZeroMemory(&outInfo, sizeof(outInfo));
+        if (!arg || !arg[0])
+        {
+            if (outError) *outError = ERROR_INVALID_PARAMETER;
+            return false;
+        }
+
+        SENTRYONE_QUERY_RESPONSE resp = {};
+        if (!QueryVolumes(resp, outError))
+            return false;
+
+        // Check numeric VolumeId first
+        bool allDigits = true;
+        for (LPCWSTR p = arg; *p; p++)
+        {
+            if (*p < L'0' || *p > L'9')
+            {
+                allDigits = false;
+                break;
+            }
+        }
+        if (allDigits)
+        {
+            ULONG id = wcstoul(arg, nullptr, 10);
+            for (ULONG i = 0; i < resp.Count; i++)
+            {
+                if (resp.Volumes[i].VolumeId == id)
+                {
+                    outInfo = resp.Volumes[i];
+                    if (outError) *outError = ERROR_SUCCESS;
+                    return true;
+                }
+            }
+        }
+
+        // Check mount point / drive letter or device name
+        for (ULONG i = 0; i < resp.Count; i++)
+        {
+            if (MatchMountPoint(resp.Volumes[i].MountPoint, arg) ||
+                _wcsicmp(resp.Volumes[i].DeviceName, arg) == 0)
+            {
+                outInfo = resp.Volumes[i];
+                if (outError) *outError = ERROR_SUCCESS;
+                return true;
+            }
+        }
+
+        if (outError) *outError = ERROR_NOT_FOUND;
+        return false;
+    }
+
+    static bool SendPassphraseIoctl(
+        DWORD ioctlCode,
+        ULONG volumeId,
+        const char* passphraseUtf8,
+        size_t passphraseLen,
+        DWORD* outError)
+    {
+        if (outError) *outError = ERROR_SUCCESS;
+
+        if (!passphraseUtf8 || passphraseLen == 0 || passphraseLen > SENTRYONE_MAX_PASSPHRASE_LEN)
+        {
+            if (outError) *outError = ERROR_INVALID_PARAMETER;
+            return false;
+        }
+
+        HANDLE hDev = OpenControlDevice(GENERIC_READ | GENERIC_WRITE);
+        if (hDev == INVALID_HANDLE_VALUE)
+        {
+            if (outError) *outError = GetLastError();
+            return false;
+        }
+
+        SENTRYONE_NONCE_RESPONSE nonceResp = {};
+        SENTRYONE_KEY_REQUEST keyReq = {};
+        DWORD bytesReturned = 0;
+        BOOL ok = FALSE;
+        DWORD err = ERROR_SUCCESS;
+
+        VirtualLock(&nonceResp, sizeof(nonceResp));
+        VirtualLock(&keyReq, sizeof(keyReq));
+
+        ok = DeviceIoControl(
+            hDev,
+            IOCTL_SENTRYONE_GET_SESSION_NONCE,
+            nullptr, 0,
+            &nonceResp, sizeof(nonceResp),
+            &bytesReturned,
+            nullptr
+        );
+        if (!ok)
+        {
+            err = GetLastError();
+            goto Cleanup;
+        }
+
+        keyReq.VolumeId = volumeId;
+        keyReq.SessionId = nonceResp.SessionId;
+        keyReq.PassphraseLength = (ULONG)passphraseLen;
+        for (size_t i = 0; i < passphraseLen; i++)
+        {
+            keyReq.MaskedPassphrase[i] = (UCHAR)passphraseUtf8[i] ^ nonceResp.Nonce[i];
+        }
+
+        ok = DeviceIoControl(
+            hDev,
+            ioctlCode,
+            &keyReq, sizeof(keyReq),
+            nullptr, 0,
+            &bytesReturned,
+            nullptr
+        );
+        if (!ok)
+        {
+            err = GetLastError();
+        }
+
+    Cleanup:
+        SecureZeroMemory(&nonceResp, sizeof(nonceResp));
+        SecureZeroMemory(&keyReq, sizeof(keyReq));
+        VirtualUnlock(&nonceResp, sizeof(nonceResp));
+        VirtualUnlock(&keyReq, sizeof(keyReq));
+        CloseHandle(hDev);
+
+        if (outError) *outError = err;
+        return ok != FALSE;
+    }
+
+    bool ProtectVolume(ULONG volumeId, const char* passphraseUtf8, size_t passphraseLen, DWORD* outError)
+    {
+        return SendPassphraseIoctl(IOCTL_SENTRYONE_PROTECT_VOLUME, volumeId, passphraseUtf8, passphraseLen, outError);
+    }
+
+    bool UnlockVolume(ULONG volumeId, const char* passphraseUtf8, size_t passphraseLen, DWORD* outError)
+    {
+        return SendPassphraseIoctl(IOCTL_SENTRYONE_UNLOCK_VOLUME, volumeId, passphraseUtf8, passphraseLen, outError);
+    }
+
+    static bool SendSimpleOp(DWORD ioctlCode, ULONG volumeId, DWORD* outError)
+    {
+        if (outError) *outError = ERROR_SUCCESS;
+
+        HANDLE hDev = OpenControlDevice(GENERIC_WRITE | GENERIC_READ);
+        if (hDev == INVALID_HANDLE_VALUE)
+        {
+            if (outError) *outError = GetLastError();
+            return false;
+        }
+
+        SENTRYONE_VOLUME_OP_REQUEST req = { volumeId };
+        DWORD bytesReturned = 0;
+        BOOL ok = DeviceIoControl(
+            hDev,
+            ioctlCode,
+            &req, sizeof(req),
+            nullptr, 0,
+            &bytesReturned,
+            nullptr
+        );
+        DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+        CloseHandle(hDev);
+
+        if (outError) *outError = err;
+        return ok != FALSE;
+    }
+
+    bool LockVolume(ULONG volumeId, DWORD* outError)
+    {
+        return SendSimpleOp(IOCTL_SENTRYONE_LOCK_VOLUME, volumeId, outError);
+    }
+
+    bool UnprotectVolume(ULONG volumeId, DWORD* outError)
+    {
+        return SendSimpleOp(IOCTL_SENTRYONE_UNPROTECT_VOLUME, volumeId, outError);
+    }
+
+    bool DismountVolume(const SENTRYONE_VOLUME_INFO& vol, DWORD* outError)
+    {
+        if (outError) *outError = ERROR_SUCCESS;
+        std::wstring path = BuildVolumeWin32Path(vol);
+
+        HANDLE hVol = CreateFileW(
+            path.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            0,
+            nullptr
+        );
+        if (hVol == INVALID_HANDLE_VALUE)
+        {
+            if (outError) *outError = GetLastError();
+            return false;
+        }
+
+        DWORD bytesReturned = 0;
+        BOOL ok = DeviceIoControl(hVol, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &bytesReturned, nullptr);
+        DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+        CloseHandle(hVol);
+
+        if (outError) *outError = err;
+        return ok != FALSE;
+    }
+
+    bool GetVolumeSizeBytes(const SENTRYONE_VOLUME_INFO& vol, ULONGLONG& outBytes, DWORD* outError)
+    {
+        outBytes = 0;
+        if (outError) *outError = ERROR_SUCCESS;
+
+        std::wstring path = BuildVolumeWin32Path(vol);
+        HANDLE hVol = CreateFileW(
+            path.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            0,
+            nullptr
+        );
+        if (hVol == INVALID_HANDLE_VALUE)
+        {
+            if (outError) *outError = GetLastError();
+            return false;
+        }
+
+        GET_LENGTH_INFORMATION lenInfo = {};
+        DWORD bytesReturned = 0;
+        BOOL ok = DeviceIoControl(
+            hVol,
+            IOCTL_DISK_GET_LENGTH_INFO,
+            nullptr, 0,
+            &lenInfo, sizeof(lenInfo),
+            &bytesReturned,
+            nullptr
+        );
+        DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+        CloseHandle(hVol);
+
+        if (ok && lenInfo.Length.QuadPart > 0)
+        {
+            outBytes = (ULONGLONG)lenInfo.Length.QuadPart;
+        }
+
+        if (outError) *outError = err;
+        return ok != FALSE;
+    }
+
+    bool GetVolumeLabelAndFs(LPCWSTR mountPoint, std::wstring& outLabel, std::wstring& outFs)
+    {
+        outLabel.clear();
+        outFs.clear();
+
+        WCHAR root[4];
+        if (!NormalizeDriveRoot(mountPoint, root))
+            return false;
+
+        WCHAR labelBuf[MAX_PATH + 1] = {};
+        WCHAR fsBuf[MAX_PATH + 1] = {};
+        BOOL ok = GetVolumeInformationW(
+            root,
+            labelBuf, MAX_PATH,
+            nullptr, nullptr, nullptr,
+            fsBuf, MAX_PATH
+        );
+        if (ok)
+        {
+            outLabel = labelBuf;
+            outFs = fsBuf;
+        }
+        return ok != FALSE;
+    }
+
+    void NotifyShellDriveChanged(LPCWSTR mountPoint)
+    {
+        WCHAR root[4];
+        if (NormalizeDriveRoot(mountPoint, root))
+        {
+            SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, root, nullptr);
+            SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, root, nullptr);
+        }
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSHNOWAIT, nullptr, nullptr);
+    }
+
+    void OpenDriveInExplorer(LPCWSTR mountPoint)
+    {
+        WCHAR root[4];
+        if (!NormalizeDriveRoot(mountPoint, root))
+            return;
+
+        // Launch explorer.exe directly so we don't recurse through Drive default verb overrides
+        WCHAR args[32];
+        wsprintfW(args, L"\"%s\"", root);
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", args, nullptr, SW_SHOWNORMAL);
+    }
+
+    const char* StateToLabel(SENTRYONE_VOLUME_STATE state)
+    {
+        switch (state)
+        {
+        case SentryOneStateUnprotected:       return "Unprotected";
+        case SentryOneStateProtectedUnlocked: return "Protected (Unlocked)";
+        case SentryOneStateProtectedLocked:   return "Protected (Locked)";
+        default:                              return "Unknown";
+        }
+    }
+
+    std::string FormatWin32Error(DWORD err)
+    {
+        if (err == ERROR_SUCCESS)
+            return "Success";
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+            return "SentryDrv control device not found. Verify SentryDrv.sys is loaded.";
+        if (err == ERROR_ACCESS_DENIED)
+            return "Access denied. Run SentryGui as Administrator.";
+        if (err == ERROR_INVALID_PASSWORD || err == ERROR_WRONG_PASSWORD)
+            return "Incorrect passphrase.";
+
+        LPSTR msgBuf = nullptr;
+        DWORD len = FormatMessageA(
+            FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+            nullptr, err, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+            (LPSTR)&msgBuf, 0, nullptr
+        );
+        std::string result;
+        if (len > 0 && msgBuf)
+        {
+            result.assign(msgBuf, len);
+            while (!result.empty() && (result.back() == '\r' || result.back() == '\n' || result.back() == ' '))
+                result.pop_back();
+            LocalFree(msgBuf);
+        }
+        else
+        {
+            char tmp[64];
+            wsprintfA(tmp, "Windows error %lu", err);
+            result = tmp;
+        }
+        return result;
+    }
+}
