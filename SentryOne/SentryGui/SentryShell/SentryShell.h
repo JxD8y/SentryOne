@@ -8,6 +8,7 @@
 
 #define IDI_SENTRY_LOCKED   101
 #define IDI_SENTRY_UNLOCKED 102
+#define IDI_SENTRY_APP      103
 
 // {A7E3C1D0-4F2B-4A8E-9C1D-100000000001}
 extern const CLSID CLSID_SentryLockedOverlay;

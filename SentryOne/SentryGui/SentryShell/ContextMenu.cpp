@@ -18,6 +18,7 @@ public:
         : m_RefCount(1)
         , m_State(SentryOneStateUnprotected)
         , m_HasDrive(false)
+        , m_MenuBitmap(nullptr)
     {
         m_DriveRoot[0] = L'\0';
         DllAddRef();
@@ -25,6 +26,11 @@ public:
 
     ~CSentryContextMenu()
     {
+        if (m_MenuBitmap)
+        {
+            DeleteObject(m_MenuBitmap);
+            m_MenuBitmap = nullptr;
+        }
         DllRelease();
     }
 
@@ -143,25 +149,37 @@ public:
 
         InsertMenuW(hmenu, indexMenu++, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
 
+        HBITMAP hMenuBmp = EnsureMenuBitmap();
+        auto insertItem = [&](UINT cmdId, LPCWSTR text)
+        {
+            MENUITEMINFOW mii = {};
+            mii.cbSize = sizeof(mii);
+            mii.fMask = MIIM_ID | MIIM_STRING | (hMenuBmp ? MIIM_BITMAP : 0);
+            mii.wID = cmdId;
+            mii.dwTypeData = const_cast<LPWSTR>(text);
+            mii.hbmpItem = hMenuBmp;
+            InsertMenuItemW(hmenu, indexMenu++, TRUE, &mii);
+        };
+
         if (m_State == SentryOneStateProtectedLocked)
         {
-            InsertMenuW(hmenu, indexMenu++, MF_BYPOSITION | MF_STRING, idCmdFirst + nextOffset, L"Unlock Drive with SentryOne...");
+            insertItem(idCmdFirst + nextOffset, L"Unlock Drive with SentryOne...");
             m_CmdMap.push_back(CmdUnlock);
             nextOffset++;
         }
         else if (m_State == SentryOneStateProtectedUnlocked)
         {
-            InsertMenuW(hmenu, indexMenu++, MF_BYPOSITION | MF_STRING, idCmdFirst + nextOffset, L"Lock Drive (SentryOne)");
+            insertItem(idCmdFirst + nextOffset, L"Lock Drive (SentryOne)");
             m_CmdMap.push_back(CmdLock);
             nextOffset++;
 
-            InsertMenuW(hmenu, indexMenu++, MF_BYPOSITION | MF_STRING, idCmdFirst + nextOffset, L"Turn Off SentryOne Protection...");
+            insertItem(idCmdFirst + nextOffset, L"Turn Off SentryOne Protection...");
             m_CmdMap.push_back(CmdUnprotect);
             nextOffset++;
         }
         else
         {
-            InsertMenuW(hmenu, indexMenu++, MF_BYPOSITION | MF_STRING, idCmdFirst + nextOffset, L"Protect Drive with SentryOne...");
+            insertItem(idCmdFirst + nextOffset, L"Protect Drive with SentryOne...");
             m_CmdMap.push_back(CmdProtect);
             nextOffset++;
         }
@@ -235,10 +253,76 @@ public:
     }
 
 private:
+    HBITMAP EnsureMenuBitmap()
+    {
+        if (m_MenuBitmap)
+            return m_MenuBitmap;
+
+        int cx = GetSystemMetrics(SM_CXSMICON);
+        int cy = GetSystemMetrics(SM_CYSMICON);
+        if (cx <= 0) cx = 16;
+        if (cy <= 0) cy = 16;
+
+        HICON hIcon = (HICON)LoadImageW(
+            g_hModule,
+            MAKEINTRESOURCEW(IDI_SENTRY_APP),
+            IMAGE_ICON,
+            cx,
+            cy,
+            0);
+        if (!hIcon)
+            return nullptr;
+
+        BITMAPINFO bmi = {};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = cx;
+        bmi.bmiHeader.biHeight = -cy; // top-down
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        HDC hdcScreen = GetDC(nullptr);
+        HDC hdcMem = CreateCompatibleDC(hdcScreen);
+        void* bits = nullptr;
+        HBITMAP hDib = CreateDIBSection(hdcMem, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (hDib && bits)
+        {
+            const size_t pixelCount = (size_t)cx * (size_t)cy;
+            ZeroMemory(bits, pixelCount * 4);
+            HGDIOBJ oldObj = SelectObject(hdcMem, hDib);
+            DrawIconEx(hdcMem, 0, 0, hIcon, cx, cy, 0, nullptr, DI_NORMAL);
+            SelectObject(hdcMem, oldObj);
+
+            // Windows menu items (MIIM_BITMAP) require premultiplied BGRA alpha
+            BYTE* px = static_cast<BYTE*>(bits);
+            for (size_t i = 0; i < pixelCount; i++)
+            {
+                BYTE a = px[i * 4 + 3];
+                if (a < 255)
+                {
+                    px[i * 4 + 0] = (BYTE)((px[i * 4 + 0] * a + 127) / 255);
+                    px[i * 4 + 1] = (BYTE)((px[i * 4 + 1] * a + 127) / 255);
+                    px[i * 4 + 2] = (BYTE)((px[i * 4 + 2] * a + 127) / 255);
+                }
+            }
+            m_MenuBitmap = hDib;
+        }
+        else if (hDib)
+        {
+            DeleteObject(hDib);
+        }
+
+        if (hdcMem) DeleteDC(hdcMem);
+        if (hdcScreen) ReleaseDC(nullptr, hdcScreen);
+        DestroyIcon(hIcon);
+        return m_MenuBitmap;
+    }
+
     volatile LONG              m_RefCount;
     WCHAR                      m_DriveRoot[4];
     SENTRYONE_VOLUME_STATE     m_State;
     bool                       m_HasDrive;
+    HBITMAP                    m_MenuBitmap;
     std::vector<MenuCmdOffset> m_CmdMap;
 };
 

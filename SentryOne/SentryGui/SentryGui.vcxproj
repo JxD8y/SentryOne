@@ -172,7 +172,14 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="DriverClient.h" />
+    <ClInclude Include="resource.h" />
     <ClInclude Include="VolumeProgress.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="SentryGui.rc" />
+  </ItemGroup>
+  <ItemGroup>
+    <Image Include="sn.ico" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

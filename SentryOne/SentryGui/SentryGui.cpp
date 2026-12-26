@@ -18,6 +18,7 @@
 
 #include "DriverClient.h"
 #include "VolumeProgress.h"
+#include "resource.h"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dwmapi.lib")
@@ -38,11 +39,12 @@
 #define DWMWA_TEXT_COLOR 36
 #endif
 
-// Fonts loaded during ImGui initialization
+// Fonts & app icon texture loaded during initialization
 static ImFont* g_FontBody = nullptr;
 static ImFont* g_FontTitle = nullptr;
 static ImFont* g_FontSmall = nullptr;
 static ImFont* g_FontMono = nullptr;
+static ID3D11ShaderResourceView* g_AppIconSrv = nullptr;
 
 // DirectX 11 globals
 static ID3D11Device*           g_pd3dDevice = nullptr;
@@ -752,6 +754,34 @@ static ID3D11ShaderResourceView* FindVolumeIcon(const SENTRYONE_VOLUME_INFO& vol
     return nullptr;
 }
 
+static void LoadAppIconTexture(HINSTANCE hInstance)
+{
+    if (g_AppIconSrv || !g_pd3dDevice)
+        return;
+
+    HICON hIcon = (HICON)LoadImageW(
+        hInstance,
+        MAKEINTRESOURCEW(IDI_SENTRY_APP),
+        IMAGE_ICON,
+        64,
+        64,
+        0);
+    if (!hIcon)
+        return;
+
+    g_AppIconSrv = CreateTextureFromHIcon(hIcon);
+    DestroyIcon(hIcon);
+}
+
+static void ClearAppIconTexture()
+{
+    if (g_AppIconSrv)
+    {
+        g_AppIconSrv->Release();
+        g_AppIconSrv = nullptr;
+    }
+}
+
 static void RefreshVolumes()
 {
     ClearVolumeIcons();
@@ -1301,8 +1331,18 @@ static std::string VolumeShortLetter(const SENTRYONE_VOLUME_INFO& vol)
 static void RenderBrandHeader(const char* subtitle, bool showDriverPill)
 {
     ImVec2 cursor = ImGui::GetCursorScreenPos();
-    const float logoSize = 28.0f;
-    DrawShieldLogo(ImVec2(cursor.x, cursor.y + 4.0f), logoSize);
+    const float logoSize = 30.0f;
+    if (g_AppIconSrv)
+    {
+        ImGui::GetWindowDrawList()->AddImage(
+            (ImTextureID)(intptr_t)g_AppIconSrv,
+            ImVec2(cursor.x, cursor.y + 5.0f),
+            ImVec2(cursor.x + logoSize, cursor.y + 5.0f + logoSize));
+    }
+    else
+    {
+        DrawShieldLogo(ImVec2(cursor.x, cursor.y + 4.0f), logoSize);
+    }
 
     ImGui::SetCursorScreenPos(ImVec2(cursor.x + logoSize + 10.0f, cursor.y));
     if (g_FontTitle) ImGui::PushFont(g_FontTitle);
@@ -2273,6 +2313,13 @@ static void RenderUnlockCard(float cardWidth, float cardHeight)
                 dl->AddCircleFilled(badgeCenter, 5.8f, ToU32(Theme::BgCard, 1.0f));
                 dl->AddCircleFilled(badgeCenter, 4.0f, ToU32(Theme::Warning, 1.0f));
             }
+            else if (g_AppIconSrv)
+            {
+                ImGui::GetWindowDrawList()->AddImage(
+                    (ImTextureID)(intptr_t)g_AppIconSrv,
+                    ImVec2(headerScreen.x, headerScreen.y + 5.0f),
+                    ImVec2(headerScreen.x + 30.0f, headerScreen.y + 35.0f));
+            }
             else
             {
                 DrawShieldLogo(ImVec2(headerScreen.x, headerScreen.y + 6.0f), 28.0f);
@@ -2575,10 +2622,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
         }
     }
 
+    HICON hIconBig = (HICON)LoadImageW(
+        hInstance, MAKEINTRESOURCEW(IDI_SENTRY_APP), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
+    HICON hIconSm = (HICON)LoadImageW(
+        hInstance, MAKEINTRESOURCEW(IDI_SENTRY_APP), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+
     WNDCLASSEXW wc = {
         sizeof(wc), CS_CLASSDC, WndProc, 0L, 0L,
-        hInstance, nullptr, nullptr, nullptr, nullptr,
-        L"SentryOneGuiClass", nullptr
+        hInstance, hIconBig, nullptr, nullptr, nullptr,
+        L"SentryOneGuiClass", hIconSm
     };
     ::RegisterClassExW(&wc);
 
@@ -2622,6 +2676,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
         ::UnregisterClassW(wc.lpszClassName, wc.hInstance);
         return 1;
     }
+
+    if (hIconBig) ::SendMessageW(g_MainHwnd, WM_SETICON, ICON_BIG, (LPARAM)hIconBig);
+    if (hIconSm)  ::SendMessageW(g_MainHwnd, WM_SETICON, ICON_SMALL, (LPARAM)hIconSm);
+    LoadAppIconTexture(hInstance);
 
     ::ShowWindow(g_MainHwnd, nShowCmd);
     ::UpdateWindow(g_MainHwnd);
@@ -2691,6 +2749,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
     ScrubPasswords();
 
     ClearVolumeIcons();
+    ClearAppIconTexture();
 
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
@@ -2699,6 +2758,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
     CleanupDeviceD3D();
     ::DestroyWindow(g_MainHwnd);
     ::UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    if (hIconBig) DestroyIcon(hIconBig);
+    if (hIconSm)  DestroyIcon(hIconSm);
 
     return 0;
 }
