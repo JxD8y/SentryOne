@@ -2051,7 +2051,7 @@ static void RenderActionCard(float cardWidth, float cardHeight)
                 ImGui::TextColored(Theme::TextPrimary, "Protect Drive %s", volTitle.c_str());
                 if (g_FontTitle) ImGui::PopFont();
                 RenderVolumeSubtitle();
-                ImGui::Dummy(ImVec2(0.0f, 10.0f));
+                ImGui::Dummy(ImVec2(0.0f, 6.0f));
 
                 bool isSysDrive = SentryClient::IsSystemDrive(g_App.TargetVolume.MountPoint);
                 bool busy = g_App.MigrationRunning.load();
@@ -2074,14 +2074,13 @@ static void RenderActionCard(float cardWidth, float cardHeight)
                     if (StyledButton(g_App.ShowPassword ? "Hide" : "Show", ButtonVariant::Secondary, ImVec2(toggleW, 36.0f)))
                         g_App.ShowPassword = !g_App.ShowPassword;
 
-                    ImGui::Dummy(ImVec2(0.0f, 4.0f));
                     PushInputStyle();
                     ImGui::SetNextItemWidth(contentW);
                     ImGui::InputTextWithHint("##ProtectConfirm", "Confirm passphrase...",
                         g_App.ConfirmPassword, IM_ARRAYSIZE(g_App.ConfirmPassword), flags);
                     PopInputStyle();
 
-                    ImGui::Dummy(ImVec2(0.0f, 8.0f));
+                    ImGui::Dummy(ImVec2(0.0f, 2.0f));
                     if (g_FontSmall) ImGui::PushFont(g_FontSmall);
                     if (ImGui::RadioButton("Encrypt all non-zero data (safe after quick format)", g_App.EncryptAllNonZero))
                         g_App.EncryptAllNonZero = true;
@@ -2089,7 +2088,7 @@ static void RenderActionCard(float cardWidth, float cardHeight)
                         g_App.EncryptAllNonZero = false;
                     if (g_FontSmall) ImGui::PopFont();
 
-                    ImGui::Dummy(ImVec2(0.0f, 10.0f));
+                    ImGui::Dummy(ImVec2(0.0f, 4.0f));
                     if (StyledButton(busy ? "Encrypting..." : "Encrypt & Protect Drive", ButtonVariant::Primary, ImVec2(contentW, 38.0f)))
                     {
                         size_t len = std::strlen(g_App.Password);
@@ -2197,15 +2196,15 @@ static void GetDesiredClientSize(AppMode mode, UINT& outW, UINT& outH)
         break;
     case AppMode::Lock:
         outW = 470;
-        outH = 290;
+        outH = g_App.StatusMessage.empty() ? 370 : 400;
         break;
     case AppMode::Unprotect:
         outW = 500;
-        outH = 345;
+        outH = g_App.StatusMessage.empty() ? 425 : 455;
         break;
     case AppMode::Protect:
         outW = 520;
-        outH = 408;
+        outH = g_App.StatusMessage.empty() ? 504 : 536;
         break;
     case AppMode::Manager:
     case AppMode::Advanced:
