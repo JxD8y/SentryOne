@@ -33,6 +33,18 @@ ULONGLONG ComputeHeaderChecksum(_In_ const SENTRYONE_DISK_HEADER* Hdr)
     return hash;
 }
 
+ULONGLONG ComputeSlotsChecksum(_In_ const SENTRYONE_DISK_HEADER* Hdr)
+{
+    const UCHAR* start = (const UCHAR*)&Hdr->PasswordSlot;
+    ULONG len = FIELD_OFFSET(SENTRYONE_DISK_HEADER, SlotsChecksum) - FIELD_OFFSET(SENTRYONE_DISK_HEADER, PasswordSlot);
+    ULONGLONG hash = 14695981039346656037ULL; // FNV-1a 64-bit offset basis
+    for (ULONG i = 0; i < len; i++) {
+        hash ^= (ULONGLONG)start[i];
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
 VOID ComputeTailLayout(
     _In_ ULONGLONG PhysicalLength,
     _Out_ PULONGLONG OutUsableLength,
@@ -52,7 +64,7 @@ static BOOLEAN IsValidDiskHeader(
 )
 {
     if (Hdr->Magic != SENTRYONE_HEADER_MAGIC ||
-        Hdr->Version != SENTRYONE_HEADER_VER ||
+        (Hdr->Version != SENTRYONE_HEADER_VER_V3 && Hdr->Version != SENTRYONE_HEADER_VER) ||
         Hdr->Reserved0 != 0 ||
         Hdr->KdfIterations == 0 ||
         Hdr->KdfIterations > SENTRYONE_MAX_PBKDF2_ITERATIONS ||
@@ -63,7 +75,27 @@ static BOOLEAN IsValidDiskHeader(
         return FALSE;
     }
 
-    return Hdr->HeaderChecksum == ComputeHeaderChecksum(Hdr);
+    if (Hdr->HeaderChecksum != ComputeHeaderChecksum(Hdr)) {
+        return FALSE;
+    }
+
+    if (Hdr->Version == SENTRYONE_HEADER_VER) {
+        if (Hdr->SlotsChecksum != ComputeSlotsChecksum(Hdr)) {
+            return FALSE;
+        }
+        if ((Hdr->PasswordSlot.Flags & SENTRYONE_SLOT_FLAG_USED) == 0 ||
+            Hdr->PasswordSlot.KdfIterations == 0 ||
+            Hdr->PasswordSlot.KdfIterations > SENTRYONE_MAX_PBKDF2_ITERATIONS) {
+            return FALSE;
+        }
+        BOOLEAN hasRecFlag = (Hdr->HeaderFlags & SENTRYONE_HDR_FLAG_HAS_RECOVERY) != 0;
+        BOOLEAN hasRecSlot = (Hdr->RecoverySlot.Flags & SENTRYONE_SLOT_FLAG_USED) != 0;
+        if (hasRecFlag != hasRecSlot) {
+            return FALSE;
+        }
+    }
+
+    return TRUE;
 }
 
 NTSTATUS SyncQueryLowerVolumeLength(
@@ -196,11 +228,30 @@ NTSTATUS SyncQueryLowerVolumeLength(
         VolExt->HeaderProbed = TRUE;
         VolExt->PhysicalLength = physicalLength;
         if (valid) {
+            VolExt->HeaderVersion = hdr->Version;
             VolExt->UsableLength = hdr->UsableLength;
             VolExt->KdfIterations = hdr->KdfIterations;
             VolExt->SparseMode = (hdr->HeaderFlags & SENTRYONE_HDR_FLAG_SPARSE) != 0;
-            RtlCopyMemory(VolExt->KeySalt, hdr->Salt, SENTRYONE_SALT_SIZE);
-            RtlCopyMemory(VolExt->KeyVerifier, hdr->KeyVerifier, SENTRYONE_KEY_VERIFIER_SIZE);
+            if (hdr->Version == SENTRYONE_HEADER_VER) {
+                RtlZeroMemory(VolExt->KeySalt, sizeof(VolExt->KeySalt));
+                RtlZeroMemory(VolExt->KeyVerifier, sizeof(VolExt->KeyVerifier));
+                RtlCopyMemory(&VolExt->PasswordSlot, &hdr->PasswordSlot, sizeof(SENTRYONE_KEY_SLOT));
+                if ((hdr->HeaderFlags & SENTRYONE_HDR_FLAG_HAS_RECOVERY) != 0) {
+                    RtlCopyMemory(&VolExt->RecoverySlot, &hdr->RecoverySlot, sizeof(SENTRYONE_KEY_SLOT));
+                    VolExt->HasRecoveryKey = TRUE;
+                }
+                else {
+                    RtlZeroMemory(&VolExt->RecoverySlot, sizeof(SENTRYONE_KEY_SLOT));
+                    VolExt->HasRecoveryKey = FALSE;
+                }
+            }
+            else {
+                RtlCopyMemory(VolExt->KeySalt, hdr->Salt, SENTRYONE_SALT_SIZE);
+                RtlCopyMemory(VolExt->KeyVerifier, hdr->KeyVerifier, SENTRYONE_KEY_VERIFIER_SIZE);
+                RtlZeroMemory(&VolExt->PasswordSlot, sizeof(SENTRYONE_KEY_SLOT));
+                RtlZeroMemory(&VolExt->RecoverySlot, sizeof(SENTRYONE_KEY_SLOT));
+                VolExt->HasRecoveryKey = FALSE;
+            }
             VolExt->HasKey = FALSE;
             VolExt->CryptoKey = NULL;
             VolExt->State = SentryOneStateProtectedLocked;

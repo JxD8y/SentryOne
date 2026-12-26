@@ -23,7 +23,8 @@ namespace SentryProgress
         const SENTRYONE_VOLUME_INFO& vol,
         const char* passphraseUtf8,
         size_t passphraseLen,
-        bool encryptAllNonZero = true
+        bool encryptAllNonZero = true,
+        const UCHAR* recoveryKey = nullptr
     );
 
     VolumeMigrationResult UnprotectVolumeWithProgress(

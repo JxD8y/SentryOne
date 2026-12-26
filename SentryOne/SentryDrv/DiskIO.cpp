@@ -401,6 +401,82 @@ NTSTATUS WriteOnDiskHeader(
     return status;
 }
 
+NTSTATUS WriteOnDiskHeaderV4(
+    _In_ PVOLUME_FILTER_EXTENSION VolExt,
+    _In_ ULONGLONG PhysicalLength,
+    _In_ ULONGLONG UsableLength,
+    _In_ ULONG HeaderFlags,
+    _In_ const SENTRYONE_KEY_SLOT* PasswordSlot,
+    _In_opt_ const SENTRYONE_KEY_SLOT* RecoverySlot
+)
+{
+    if (PhysicalLength < SENTRYONE_MIN_VOLUME_SIZE || PasswordSlot == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    ULONGLONG maxUsable = 0;
+    ULONGLONG backupOffset = 0;
+    ULONGLONG primaryOffset = 0;
+    ComputeTailLayout(PhysicalLength, &maxUsable, &backupOffset, &primaryOffset);
+
+    if (UsableLength == 0 || UsableLength > maxUsable ||
+        (UsableLength % SENTRYONE_SECTOR_SIZE) != 0 ||
+        (PasswordSlot->Flags & SENTRYONE_SLOT_FLAG_USED) == 0 ||
+        PasswordSlot->KdfIterations == 0 ||
+        PasswordSlot->KdfIterations > SENTRYONE_MAX_PBKDF2_ITERATIONS) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (RecoverySlot != NULL && (RecoverySlot->Flags & SENTRYONE_SLOT_FLAG_USED) == 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    PSENTRYONE_DISK_HEADER hdr = (PSENTRYONE_DISK_HEADER)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, SENTRYONE_HEADER_SIZE, SENTRYONE_POOL_TAG);
+    if (hdr == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    RtlZeroMemory(hdr, SENTRYONE_HEADER_SIZE);
+    hdr->Magic = SENTRYONE_HEADER_MAGIC;
+    hdr->Version = SENTRYONE_HEADER_VER;
+    hdr->KdfIterations = PasswordSlot->KdfIterations;
+    hdr->HeaderFlags = (HeaderFlags & ~SENTRYONE_HDR_FLAG_HAS_RECOVERY) |
+                       SENTRYONE_HDR_FLAG_ENCRYPTED |
+                       (RecoverySlot != NULL ? SENTRYONE_HDR_FLAG_HAS_RECOVERY : 0);
+    hdr->Reserved0 = 0;
+    hdr->UsableLength = UsableLength;
+    hdr->HeaderChecksum = ComputeHeaderChecksum(hdr);
+
+    RtlCopyMemory(&hdr->PasswordSlot, PasswordSlot, sizeof(SENTRYONE_KEY_SLOT));
+    if (RecoverySlot != NULL) {
+        RtlCopyMemory(&hdr->RecoverySlot, RecoverySlot, sizeof(SENTRYONE_KEY_SLOT));
+    }
+    hdr->SlotsChecksum = ComputeSlotsChecksum(hdr);
+
+    // Write backup header first, then primary header so an interrupted write leaves one consistent copy
+    NTSTATUS status = SyncLowerVolumeIo(
+        VolExt->LowerDeviceObject,
+        IRP_MJ_WRITE,
+        hdr,
+        SENTRYONE_HEADER_SIZE,
+        backupOffset
+    );
+    if (NT_SUCCESS(status)) {
+        status = SyncLowerVolumeIo(
+            VolExt->LowerDeviceObject,
+            IRP_MJ_WRITE,
+            hdr,
+            SENTRYONE_HEADER_SIZE,
+            primaryOffset
+        );
+    }
+
+    RtlSecureZeroMemory(hdr, SENTRYONE_HEADER_SIZE);
+    ExFreePoolWithTag(hdr, SENTRYONE_POOL_TAG);
+    return status;
+}
+
 static BOOLEAN IsAllZeroBuffer(
     _In_reads_bytes_(Length) const UCHAR* Buffer,
     _In_ ULONG Length

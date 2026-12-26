@@ -20,6 +20,8 @@ namespace SentryClient
 
     bool ProtectVolume(ULONG volumeId, const char* passphraseUtf8, size_t passphraseLen, DWORD* outError = nullptr);
     bool UnlockVolume(ULONG volumeId, const char* passphraseUtf8, size_t passphraseLen, DWORD* outError = nullptr);
+    bool UnlockVolumeWithRecovery(ULONG volumeId, const UCHAR recoveryKey[SENTRYONE_RECOVERY_KEY_SIZE], DWORD* outError = nullptr);
+    bool ResetVolumePassphrase(ULONG volumeId, const char* newPassphraseUtf8, size_t newPassphraseLen, DWORD* outError = nullptr);
     bool LockVolume(ULONG volumeId, DWORD* outError = nullptr);
     bool UnprotectVolume(ULONG volumeId, DWORD* outError = nullptr);
 
@@ -30,6 +32,7 @@ namespace SentryClient
         bool isProtect,
         const char* passphraseUtf8,
         size_t passphraseLen,
+        const UCHAR* recoveryKey,
         SENTRYONE_TRANSFORM_BEGIN_RESPONSE& outInfo,
         DWORD* outError = nullptr
     );

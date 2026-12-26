@@ -162,6 +162,8 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
             }
             SENTRYONE_VOLUME_STATE state = v->State;
             BOOLEAN hasKey = v->HasKey;
+            BOOLEAN hasRecoveryKey = v->HasRecoveryKey;
+            BOOLEAN supportsReset = (v->HeaderVersion == SENTRYONE_HEADER_VER);
             KeReleaseSpinLock(&v->StateLock, oldIrql);
 
             if (hasMount && outCount < SENTRYONE_MAX_VOLUMES) {
@@ -171,6 +173,8 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                 RtlStringCchCopyW(slot->MountPoint, SENTRYONE_MOUNT_POINT_LEN, mountPoint);
                 slot->State = state;
                 slot->HasKeyLoaded = hasKey;
+                slot->HasRecoveryKey = hasRecoveryKey;
+                slot->SupportsPassphraseReset = supportsReset;
             }
 
             IoReleaseRemoveLock(&v->RemoveLock, Irp);
@@ -197,8 +201,14 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
         }
 
         UCHAR tempNonce[SENTRYONE_NONCE_SIZE];
+        UCHAR tempRecNonce[SENTRYONE_RECOVERY_KEY_SIZE];
         status = GenerateRandomBytes(tempNonce, SENTRYONE_NONCE_SIZE);
+        if (NT_SUCCESS(status)) {
+            status = GenerateRandomBytes(tempRecNonce, SENTRYONE_RECOVERY_KEY_SIZE);
+        }
         if (!NT_SUCCESS(status)) {
+            RtlSecureZeroMemory(tempNonce, sizeof(tempNonce));
+            RtlSecureZeroMemory(tempRecNonce, sizeof(tempRecNonce));
             break;
         }
 
@@ -213,13 +223,16 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
         KeAcquireSpinLock(&handleCtx->Lock, &oldIrql);
         handleCtx->SessionId = sessionId;
         RtlCopyMemory(handleCtx->Nonce, tempNonce, SENTRYONE_NONCE_SIZE);
+        RtlCopyMemory(handleCtx->RecoveryNonce, tempRecNonce, SENTRYONE_RECOVERY_KEY_SIZE);
         handleCtx->NonceValid = TRUE;
 
         resp->SessionId = sessionId;
         RtlCopyMemory(resp->Nonce, handleCtx->Nonce, SENTRYONE_NONCE_SIZE);
+        RtlCopyMemory(resp->RecoveryNonce, handleCtx->RecoveryNonce, SENTRYONE_RECOVERY_KEY_SIZE);
         KeReleaseSpinLock(&handleCtx->Lock, oldIrql);
 
         RtlSecureZeroMemory(tempNonce, sizeof(tempNonce));
+        RtlSecureZeroMemory(tempRecNonce, sizeof(tempRecNonce));
 
         info = sizeof(SENTRYONE_NONCE_RESPONSE);
         status = STATUS_SUCCESS;
@@ -274,9 +287,8 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
             KeReleaseSpinLock(&v->StateLock, oldIrql);
 
             if (transitionStarted) {
-                UCHAR salt[SENTRYONE_SALT_SIZE];
-                UCHAR xtsKey[SENTRYONE_XTS_KEY_SIZE];
-                UCHAR verifier[SENTRYONE_KEY_VERIFIER_SIZE];
+                UCHAR vmk[SENTRYONE_XTS_KEY_SIZE] = { 0 };
+                SENTRYONE_KEY_SLOT passwordSlot = { 0 };
                 PSENTRYONE_CRYPTO_KEY newKeyCtx = NULL;
                 ULONGLONG physicalLength = 0;
                 ULONGLONG usableLength = 0;
@@ -289,18 +301,18 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                 }
                 if (NT_SUCCESS(status)) {
                     ComputeTailLayout(physicalLength, &usableLength, &backupOffset, &primaryOffset);
-                    status = GenerateRandomBytes(salt, sizeof(salt));
+                    status = GenerateRandomBytes(vmk, sizeof(vmk));
                 }
                 if (NT_SUCCESS(status)) {
-                    status = DeriveVolumeKeyAndVerifier(
+                    status = WrapVmkWithPassphrase(
                         passphrase, passphraseLen,
-                        salt, sizeof(salt),
                         SENTRYONE_PBKDF2_ITERATIONS,
-                        xtsKey, verifier
+                        vmk,
+                        &passwordSlot
                     );
                 }
                 if (NT_SUCCESS(status)) {
-                    status = CreateCryptoKeyContext(v->SelfDeviceObject, xtsKey, TRUE, &newKeyCtx);
+                    status = CreateCryptoKeyContext(v->SelfDeviceObject, vmk, TRUE, &newKeyCtx);
                 }
                 if (NT_SUCCESS(status)) {
                     // Encrypt existing non-zero sectors [0, usableLength) in-place (zero offset shift).
@@ -313,16 +325,14 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                     }
                 }
                 if (NT_SUCCESS(status)) {
-                    // Write dual checksummed tail headers (backup then primary) only after full encryption succeeds
-                    status = WriteOnDiskHeader(
+                    // Write dual checksummed v4 tail headers (backup then primary) only after full encryption succeeds
+                    status = WriteOnDiskHeaderV4(
                         v,
-                        TRUE,
                         physicalLength,
                         usableLength,
                         SENTRYONE_HDR_FLAG_ENCRYPTED | SENTRYONE_HDR_FLAG_SPARSE,
-                        SENTRYONE_PBKDF2_ITERATIONS,
-                        salt,
-                        verifier
+                        &passwordSlot,
+                        NULL
                     );
                     if (!NT_SUCCESS(status)) {
                         // Roll back encryption if header persistence failed
@@ -337,9 +347,13 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                     newKeyCtx = NULL;
                     v->PhysicalLength = physicalLength;
                     v->UsableLength = usableLength;
-                    v->KdfIterations = SENTRYONE_PBKDF2_ITERATIONS;
-                    RtlCopyMemory(v->KeySalt, salt, SENTRYONE_SALT_SIZE);
-                    RtlCopyMemory(v->KeyVerifier, verifier, SENTRYONE_KEY_VERIFIER_SIZE);
+                    v->HeaderVersion = SENTRYONE_HEADER_VER;
+                    v->KdfIterations = passwordSlot.KdfIterations;
+                    RtlZeroMemory(v->KeySalt, sizeof(v->KeySalt));
+                    RtlZeroMemory(v->KeyVerifier, sizeof(v->KeyVerifier));
+                    RtlCopyMemory(&v->PasswordSlot, &passwordSlot, sizeof(SENTRYONE_KEY_SLOT));
+                    RtlZeroMemory(&v->RecoverySlot, sizeof(SENTRYONE_KEY_SLOT));
+                    v->HasRecoveryKey = FALSE;
                     v->HasKey = TRUE;
                     v->SparseMode = TRUE;
                     v->HeaderProbed = TRUE;
@@ -351,9 +365,8 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                 if (newKeyCtx != NULL) {
                     ReleaseCryptoKey(newKeyCtx);
                 }
-                RtlSecureZeroMemory(salt, sizeof(salt));
-                RtlSecureZeroMemory(xtsKey, sizeof(xtsKey));
-                RtlSecureZeroMemory(verifier, sizeof(verifier));
+                RtlSecureZeroMemory(vmk, sizeof(vmk));
+                RtlSecureZeroMemory(&passwordSlot, sizeof(passwordSlot));
             }
             RtlSecureZeroMemory(passphrase, sizeof(passphrase));
         }
@@ -387,10 +400,12 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
         RtlSecureZeroMemory(sysBuf, inLen);
 
         if (NT_SUCCESS(status)) {
+            ULONG headerVersion = 0;
             ULONG iterations = 0;
             BOOLEAN sparseMode = FALSE;
-            UCHAR salt[SENTRYONE_SALT_SIZE];
-            UCHAR expectedVerifier[SENTRYONE_KEY_VERIFIER_SIZE];
+            UCHAR salt[SENTRYONE_SALT_SIZE] = { 0 };
+            UCHAR expectedVerifier[SENTRYONE_KEY_VERIFIER_SIZE] = { 0 };
+            SENTRYONE_KEY_SLOT passwordSlot = { 0 };
             BOOLEAN transitionStarted = FALSE;
             KIRQL oldIrql;
 
@@ -402,28 +417,39 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                 status = STATUS_DEVICE_BUSY;
             }
             else {
+                headerVersion = v->HeaderVersion;
                 iterations = v->KdfIterations;
                 sparseMode = v->SparseMode;
-                RtlCopyMemory(salt, v->KeySalt, SENTRYONE_SALT_SIZE);
-                RtlCopyMemory(expectedVerifier, v->KeyVerifier, SENTRYONE_KEY_VERIFIER_SIZE);
+                if (headerVersion == SENTRYONE_HEADER_VER) {
+                    RtlCopyMemory(&passwordSlot, &v->PasswordSlot, sizeof(SENTRYONE_KEY_SLOT));
+                }
+                else {
+                    RtlCopyMemory(salt, v->KeySalt, SENTRYONE_SALT_SIZE);
+                    RtlCopyMemory(expectedVerifier, v->KeyVerifier, SENTRYONE_KEY_VERIFIER_SIZE);
+                }
                 v->TransitionInProgress = TRUE;
                 transitionStarted = TRUE;
             }
             KeReleaseSpinLock(&v->StateLock, oldIrql);
 
             if (transitionStarted) {
-                UCHAR xtsKey[SENTRYONE_XTS_KEY_SIZE];
-                UCHAR candidateVerifier[SENTRYONE_KEY_VERIFIER_SIZE];
+                UCHAR xtsKey[SENTRYONE_XTS_KEY_SIZE] = { 0 };
+                UCHAR candidateVerifier[SENTRYONE_KEY_VERIFIER_SIZE] = { 0 };
                 PSENTRYONE_CRYPTO_KEY newKeyCtx = NULL;
 
-                status = DeriveVolumeKeyAndVerifier(
-                    passphrase, passphraseLen,
-                    salt, sizeof(salt),
-                    iterations,
-                    xtsKey, candidateVerifier
-                );
-                if (NT_SUCCESS(status) && !ConstantTimeEqual(candidateVerifier, expectedVerifier, SENTRYONE_KEY_VERIFIER_SIZE)) {
-                    status = STATUS_WRONG_PASSWORD;
+                if (headerVersion == SENTRYONE_HEADER_VER) {
+                    status = UnwrapVmkWithPassphrase(passphrase, passphraseLen, &passwordSlot, xtsKey);
+                }
+                else {
+                    status = DeriveVolumeKeyAndVerifier(
+                        passphrase, passphraseLen,
+                        salt, sizeof(salt),
+                        iterations,
+                        xtsKey, candidateVerifier
+                    );
+                    if (NT_SUCCESS(status) && !ConstantTimeEqual(candidateVerifier, expectedVerifier, SENTRYONE_KEY_VERIFIER_SIZE)) {
+                        status = STATUS_WRONG_PASSWORD;
+                    }
                 }
                 if (NT_SUCCESS(status)) {
                     status = CreateCryptoKeyContext(v->SelfDeviceObject, xtsKey, sparseMode, &newKeyCtx);
@@ -444,10 +470,188 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                 }
                 RtlSecureZeroMemory(salt, sizeof(salt));
                 RtlSecureZeroMemory(expectedVerifier, sizeof(expectedVerifier));
+                RtlSecureZeroMemory(&passwordSlot, sizeof(passwordSlot));
                 RtlSecureZeroMemory(xtsKey, sizeof(xtsKey));
                 RtlSecureZeroMemory(candidateVerifier, sizeof(candidateVerifier));
             }
             RtlSecureZeroMemory(passphrase, sizeof(passphrase));
+        }
+
+        IoReleaseRemoveLock(&v->RemoveLock, Irp);
+        break;
+    }
+
+    case IOCTL_SENTRYONE_UNLOCK_WITH_RECOVERY: {
+        if (inLen < sizeof(SENTRYONE_RECOVERY_UNLOCK_REQUEST) || sysBuf == NULL) {
+            if (sysBuf != NULL && inLen > 0) {
+                RtlSecureZeroMemory(sysBuf, inLen);
+            }
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        PSENTRYONE_RECOVERY_UNLOCK_REQUEST req = (PSENTRYONE_RECOVERY_UNLOCK_REQUEST)sysBuf;
+        PVOLUME_FILTER_EXTENSION v = FindVolumeById(req->VolumeId, Irp);
+        if (!v) {
+            RtlSecureZeroMemory(sysBuf, inLen);
+            status = STATUS_NOT_FOUND;
+            break;
+        }
+
+        UCHAR recoveryKey[SENTRYONE_RECOVERY_KEY_SIZE] = { 0 };
+        PCONTROL_HANDLE_CONTEXT handleCtx = (irpSp->FileObject != NULL)
+            ? (PCONTROL_HANDLE_CONTEXT)irpSp->FileObject->FsContext
+            : NULL;
+        status = UnmaskAndConsumeSessionRecoveryKey(handleCtx, req->SessionId, req->MaskedRecoveryKey, recoveryKey);
+        RtlSecureZeroMemory(sysBuf, inLen);
+
+        if (NT_SUCCESS(status)) {
+            SENTRYONE_KEY_SLOT recoverySlot = { 0 };
+            BOOLEAN sparseMode = FALSE;
+            BOOLEAN transitionStarted = FALSE;
+            KIRQL oldIrql;
+
+            KeAcquireSpinLock(&v->StateLock, &oldIrql);
+            if (v->State != SentryOneStateProtectedLocked) {
+                status = STATUS_INVALID_DEVICE_STATE;
+            }
+            else if (v->TransitionInProgress) {
+                status = STATUS_DEVICE_BUSY;
+            }
+            else if (v->HeaderVersion != SENTRYONE_HEADER_VER || !v->HasRecoveryKey) {
+                status = STATUS_NOT_SUPPORTED;
+            }
+            else {
+                sparseMode = v->SparseMode;
+                RtlCopyMemory(&recoverySlot, &v->RecoverySlot, sizeof(SENTRYONE_KEY_SLOT));
+                v->TransitionInProgress = TRUE;
+                transitionStarted = TRUE;
+            }
+            KeReleaseSpinLock(&v->StateLock, oldIrql);
+
+            if (transitionStarted) {
+                UCHAR xtsKey[SENTRYONE_XTS_KEY_SIZE] = { 0 };
+                PSENTRYONE_CRYPTO_KEY newKeyCtx = NULL;
+
+                status = UnwrapVmkWithRecoveryKey(recoveryKey, &recoverySlot, xtsKey);
+                if (NT_SUCCESS(status)) {
+                    status = CreateCryptoKeyContext(v->SelfDeviceObject, xtsKey, sparseMode, &newKeyCtx);
+                }
+
+                KeAcquireSpinLock(&v->StateLock, &oldIrql);
+                if (NT_SUCCESS(status)) {
+                    v->CryptoKey = newKeyCtx;
+                    newKeyCtx = NULL;
+                    v->HasKey = TRUE;
+                    v->State = SentryOneStateProtectedUnlocked;
+                }
+                v->TransitionInProgress = FALSE;
+                KeReleaseSpinLock(&v->StateLock, oldIrql);
+
+                if (newKeyCtx != NULL) {
+                    ReleaseCryptoKey(newKeyCtx);
+                }
+                RtlSecureZeroMemory(&recoverySlot, sizeof(recoverySlot));
+                RtlSecureZeroMemory(xtsKey, sizeof(xtsKey));
+            }
+            RtlSecureZeroMemory(recoveryKey, sizeof(recoveryKey));
+        }
+
+        IoReleaseRemoveLock(&v->RemoveLock, Irp);
+        break;
+    }
+
+    case IOCTL_SENTRYONE_RESET_PASSPHRASE: {
+        if (inLen < sizeof(SENTRYONE_KEY_REQUEST) || sysBuf == NULL) {
+            if (sysBuf != NULL && inLen > 0) {
+                RtlSecureZeroMemory(sysBuf, inLen);
+            }
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        PSENTRYONE_KEY_REQUEST req = (PSENTRYONE_KEY_REQUEST)sysBuf;
+        PVOLUME_FILTER_EXTENSION v = FindVolumeById(req->VolumeId, Irp);
+        if (!v) {
+            RtlSecureZeroMemory(sysBuf, inLen);
+            status = STATUS_NOT_FOUND;
+            break;
+        }
+
+        UCHAR newPassphrase[SENTRYONE_MAX_PASSPHRASE_LEN] = { 0 };
+        ULONG newPassphraseLen = 0;
+        PCONTROL_HANDLE_CONTEXT handleCtx = (irpSp->FileObject != NULL)
+            ? (PCONTROL_HANDLE_CONTEXT)irpSp->FileObject->FsContext
+            : NULL;
+        status = UnmaskAndConsumeSessionPassphrase(handleCtx, req, newPassphrase, &newPassphraseLen);
+        RtlSecureZeroMemory(sysBuf, inLen);
+
+        if (NT_SUCCESS(status)) {
+            PSENTRYONE_CRYPTO_KEY activeKey = NULL;
+            ULONGLONG physicalLength = 0;
+            ULONGLONG usableLength = 0;
+            BOOLEAN sparseMode = FALSE;
+            BOOLEAN hasRecovery = FALSE;
+            SENTRYONE_KEY_SLOT recoverySlot = { 0 };
+            BOOLEAN transitionStarted = FALSE;
+            KIRQL oldIrql;
+
+            KeAcquireSpinLock(&v->StateLock, &oldIrql);
+            if (v->State != SentryOneStateProtectedUnlocked) {
+                status = STATUS_INVALID_DEVICE_STATE;
+            }
+            else if (v->TransitionInProgress) {
+                status = STATUS_DEVICE_BUSY;
+            }
+            else if (v->HeaderVersion != SENTRYONE_HEADER_VER || v->CryptoKey == NULL || !v->HasKey) {
+                status = STATUS_NOT_SUPPORTED;
+            }
+            else {
+                activeKey = v->CryptoKey;
+                ReferenceCryptoKey(activeKey);
+                physicalLength = v->PhysicalLength;
+                usableLength = v->UsableLength;
+                sparseMode = v->SparseMode;
+                hasRecovery = v->HasRecoveryKey;
+                if (hasRecovery) {
+                    RtlCopyMemory(&recoverySlot, &v->RecoverySlot, sizeof(SENTRYONE_KEY_SLOT));
+                }
+                v->TransitionInProgress = TRUE;
+                transitionStarted = TRUE;
+            }
+            KeReleaseSpinLock(&v->StateLock, oldIrql);
+
+            if (transitionStarted) {
+                SENTRYONE_KEY_SLOT newPasswordSlot = { 0 };
+                status = WrapVmkWithPassphrase(
+                    newPassphrase,
+                    newPassphraseLen,
+                    SENTRYONE_PBKDF2_ITERATIONS,
+                    activeKey->RawXtsKey,
+                    &newPasswordSlot
+                );
+                if (NT_SUCCESS(status)) {
+                    status = WriteOnDiskHeaderV4(
+                        v,
+                        physicalLength,
+                        usableLength,
+                        SENTRYONE_HDR_FLAG_ENCRYPTED | (sparseMode ? SENTRYONE_HDR_FLAG_SPARSE : 0),
+                        &newPasswordSlot,
+                        hasRecovery ? &recoverySlot : NULL
+                    );
+                }
+
+                KeAcquireSpinLock(&v->StateLock, &oldIrql);
+                if (NT_SUCCESS(status)) {
+                    v->KdfIterations = newPasswordSlot.KdfIterations;
+                    RtlCopyMemory(&v->PasswordSlot, &newPasswordSlot, sizeof(SENTRYONE_KEY_SLOT));
+                }
+                v->TransitionInProgress = FALSE;
+                KeReleaseSpinLock(&v->StateLock, oldIrql);
+
+                ReleaseCryptoKey(activeKey);
+                RtlSecureZeroMemory(&newPasswordSlot, sizeof(newPasswordSlot));
+                RtlSecureZeroMemory(&recoverySlot, sizeof(recoverySlot));
+            }
+            RtlSecureZeroMemory(newPassphrase, sizeof(newPassphrase));
         }
 
         IoReleaseRemoveLock(&v->RemoveLock, Irp);
@@ -573,10 +777,14 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                 v->CryptoKey = NULL;
                 v->HasKey = FALSE;
                 v->SparseMode = FALSE;
+                v->HeaderVersion = 0;
+                v->HasRecoveryKey = FALSE;
                 v->KdfIterations = 0;
                 v->UsableLength = 0;
                 RtlSecureZeroMemory(v->KeySalt, sizeof(v->KeySalt));
                 RtlSecureZeroMemory(v->KeyVerifier, sizeof(v->KeyVerifier));
+                RtlSecureZeroMemory(&v->PasswordSlot, sizeof(v->PasswordSlot));
+                RtlSecureZeroMemory(&v->RecoverySlot, sizeof(v->RecoverySlot));
                 v->State = SentryOneStateUnprotected;
             }
             v->TransitionInProgress = FALSE;
@@ -621,19 +829,40 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 
         UCHAR passphrase[SENTRYONE_MAX_PASSPHRASE_LEN] = { 0 };
         ULONG passphraseLen = 0;
+        UCHAR recoveryKey[SENTRYONE_RECOVERY_KEY_SIZE] = { 0 };
         BOOLEAN isProtectReq = reqCopy.IsProtect;
+        BOOLEAN hasRecoveryKey = reqCopy.HasRecoveryKey ? TRUE : FALSE;
         status = STATUS_SUCCESS;
 
         if (isProtectReq) {
-            SENTRYONE_KEY_REQUEST keyReq = { 0 };
-            keyReq.VolumeId = reqCopy.VolumeId;
-            keyReq.SessionId = reqCopy.SessionId;
-            keyReq.PassphraseLength = reqCopy.PassphraseLength;
-            RtlCopyMemory(keyReq.MaskedPassphrase, reqCopy.MaskedPassphrase, SENTRYONE_MAX_PASSPHRASE_LEN);
-
             PCONTROL_HANDLE_CONTEXT handleCtx = (PCONTROL_HANDLE_CONTEXT)irpSp->FileObject->FsContext;
-            status = UnmaskAndConsumeSessionPassphrase(handleCtx, &keyReq, passphrase, &passphraseLen);
-            RtlSecureZeroMemory(&keyReq, sizeof(keyReq));
+            if (handleCtx == NULL) {
+                status = STATUS_INVALID_HANDLE;
+            }
+            else if (reqCopy.PassphraseLength == 0 || reqCopy.PassphraseLength > SENTRYONE_MAX_PASSPHRASE_LEN) {
+                status = STATUS_INVALID_PARAMETER;
+            }
+            else {
+                KIRQL nonceIrql;
+                status = STATUS_ACCESS_DENIED;
+                KeAcquireSpinLock(&handleCtx->Lock, &nonceIrql);
+                if (handleCtx->NonceValid && reqCopy.SessionId != 0 && reqCopy.SessionId == handleCtx->SessionId) {
+                    for (ULONG i = 0; i < reqCopy.PassphraseLength; i++) {
+                        passphrase[i] = reqCopy.MaskedPassphrase[i] ^ handleCtx->Nonce[i];
+                    }
+                    passphraseLen = reqCopy.PassphraseLength;
+                    if (hasRecoveryKey) {
+                        for (ULONG i = 0; i < SENTRYONE_RECOVERY_KEY_SIZE; i++) {
+                            recoveryKey[i] = reqCopy.MaskedRecoveryKey[i] ^ handleCtx->RecoveryNonce[i];
+                        }
+                    }
+                    RtlSecureZeroMemory(handleCtx->Nonce, sizeof(handleCtx->Nonce));
+                    RtlSecureZeroMemory(handleCtx->RecoveryNonce, sizeof(handleCtx->RecoveryNonce));
+                    handleCtx->NonceValid = FALSE;
+                    status = STATUS_SUCCESS;
+                }
+                KeReleaseSpinLock(&handleCtx->Lock, nonceIrql);
+            }
 
             if (NT_SUCCESS(status) && IsSystemDriveVolume(v)) {
                 status = STATUS_ACCESS_DENIED;
@@ -662,6 +891,7 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                     v->TransformActive = TRUE;
                     v->TransformIsProtect = TRUE;
                     v->TransformSparseMode = TRUE;
+                    v->TransformHasRecoveryKey = hasRecoveryKey;
                     v->TransformOwner = irpSp->FileObject;
                     claimed = TRUE;
                 }
@@ -683,6 +913,7 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                     v->TransformActive = TRUE;
                     v->TransformIsProtect = FALSE;
                     v->TransformSparseMode = sparseMode;
+                    v->TransformHasRecoveryKey = FALSE;
                     v->TransformOwner = irpSp->FileObject;
                     claimed = TRUE;
                 }
@@ -690,9 +921,9 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
             KeReleaseSpinLock(&v->StateLock, oldIrql);
 
             if (claimed) {
-                UCHAR salt[SENTRYONE_SALT_SIZE] = { 0 };
-                UCHAR xtsKey[SENTRYONE_XTS_KEY_SIZE] = { 0 };
-                UCHAR verifier[SENTRYONE_KEY_VERIFIER_SIZE] = { 0 };
+                UCHAR vmk[SENTRYONE_XTS_KEY_SIZE] = { 0 };
+                SENTRYONE_KEY_SLOT passwordSlot = { 0 };
+                SENTRYONE_KEY_SLOT recoverySlot = { 0 };
                 PSENTRYONE_CRYPTO_KEY sessionKey = NULL;
                 BOOLEAN isProtect = (activeKey == NULL);
 
@@ -705,18 +936,21 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                         ULONGLONG backupOffset = 0;
                         ULONGLONG primaryOffset = 0;
                         ComputeTailLayout(physicalLength, &usableLength, &backupOffset, &primaryOffset);
-                        status = GenerateRandomBytes(salt, sizeof(salt));
+                        status = GenerateRandomBytes(vmk, sizeof(vmk));
                     }
                     if (NT_SUCCESS(status)) {
-                        status = DeriveVolumeKeyAndVerifier(
+                        status = WrapVmkWithPassphrase(
                             passphrase, passphraseLen,
-                            salt, sizeof(salt),
                             SENTRYONE_PBKDF2_ITERATIONS,
-                            xtsKey, verifier
+                            vmk,
+                            &passwordSlot
                         );
                     }
+                    if (NT_SUCCESS(status) && hasRecoveryKey) {
+                        status = WrapVmkWithRecoveryKey(recoveryKey, vmk, &recoverySlot);
+                    }
                     if (NT_SUCCESS(status)) {
-                        status = CreateCryptoKeyContext(v->SelfDeviceObject, xtsKey, TRUE, &sessionKey);
+                        status = CreateCryptoKeyContext(v->SelfDeviceObject, vmk, TRUE, &sessionKey);
                     }
                     sparseMode = TRUE;
                 }
@@ -744,9 +978,15 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                     v->TransformUsableLength = usableLength;
                     v->TransformSparseMode = sparseMode;
                     if (isProtect) {
-                        v->TransformKdfIterations = SENTRYONE_PBKDF2_ITERATIONS;
-                        RtlCopyMemory(v->TransformSalt, salt, SENTRYONE_SALT_SIZE);
-                        RtlCopyMemory(v->TransformVerifier, verifier, SENTRYONE_KEY_VERIFIER_SIZE);
+                        v->TransformKdfIterations = passwordSlot.KdfIterations;
+                        v->TransformHasRecoveryKey = hasRecoveryKey;
+                        RtlCopyMemory(&v->TransformPasswordSlot, &passwordSlot, sizeof(SENTRYONE_KEY_SLOT));
+                        if (hasRecoveryKey) {
+                            RtlCopyMemory(&v->TransformRecoverySlot, &recoverySlot, sizeof(SENTRYONE_KEY_SLOT));
+                        }
+                        else {
+                            RtlZeroMemory(&v->TransformRecoverySlot, sizeof(SENTRYONE_KEY_SLOT));
+                        }
                     }
                 }
                 else {
@@ -756,8 +996,11 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                     v->TransformPhysicalLength = 0;
                     v->TransformUsableLength = 0;
                     v->TransformKdfIterations = 0;
+                    v->TransformHasRecoveryKey = FALSE;
                     RtlSecureZeroMemory(v->TransformSalt, sizeof(v->TransformSalt));
                     RtlSecureZeroMemory(v->TransformVerifier, sizeof(v->TransformVerifier));
+                    RtlSecureZeroMemory(&v->TransformPasswordSlot, sizeof(v->TransformPasswordSlot));
+                    RtlSecureZeroMemory(&v->TransformRecoverySlot, sizeof(v->TransformRecoverySlot));
                     v->TransitionInProgress = FALSE;
                 }
                 KeReleaseSpinLock(&v->StateLock, oldIrql);
@@ -768,9 +1011,9 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                 if (activeKey != NULL) {
                     ReleaseCryptoKey(activeKey);
                 }
-                RtlSecureZeroMemory(salt, sizeof(salt));
-                RtlSecureZeroMemory(xtsKey, sizeof(xtsKey));
-                RtlSecureZeroMemory(verifier, sizeof(verifier));
+                RtlSecureZeroMemory(vmk, sizeof(vmk));
+                RtlSecureZeroMemory(&passwordSlot, sizeof(passwordSlot));
+                RtlSecureZeroMemory(&recoverySlot, sizeof(recoverySlot));
 
                 if (NT_SUCCESS(status)) {
                     PSENTRYONE_TRANSFORM_BEGIN_RESPONSE resp = (PSENTRYONE_TRANSFORM_BEGIN_RESPONSE)sysBuf;
@@ -786,6 +1029,7 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
         }
 
         RtlSecureZeroMemory(passphrase, sizeof(passphrase));
+        RtlSecureZeroMemory(recoveryKey, sizeof(recoveryKey));
         IoReleaseRemoveLock(&v->RemoveLock, Irp);
         break;
     }
@@ -882,11 +1126,14 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 
         BOOLEAN isProtect = FALSE;
         BOOLEAN sparseMode = FALSE;
+        BOOLEAN hasRecoveryKey = FALSE;
         ULONGLONG physicalLength = 0;
         ULONGLONG usableLength = 0;
         ULONG iterations = 0;
         UCHAR salt[SENTRYONE_SALT_SIZE] = { 0 };
         UCHAR verifier[SENTRYONE_KEY_VERIFIER_SIZE] = { 0 };
+        SENTRYONE_KEY_SLOT passwordSlot = { 0 };
+        SENTRYONE_KEY_SLOT recoverySlot = { 0 };
         PSENTRYONE_CRYPTO_KEY transformKey = NULL;
         KIRQL oldIrql;
 
@@ -900,11 +1147,14 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
         else {
             isProtect = v->TransformIsProtect;
             sparseMode = v->TransformSparseMode;
+            hasRecoveryKey = v->TransformHasRecoveryKey;
             physicalLength = v->TransformPhysicalLength;
             usableLength = v->TransformUsableLength;
             iterations = v->TransformKdfIterations;
             RtlCopyMemory(salt, v->TransformSalt, SENTRYONE_SALT_SIZE);
             RtlCopyMemory(verifier, v->TransformVerifier, SENTRYONE_KEY_VERIFIER_SIZE);
+            RtlCopyMemory(&passwordSlot, &v->TransformPasswordSlot, sizeof(SENTRYONE_KEY_SLOT));
+            RtlCopyMemory(&recoverySlot, &v->TransformRecoverySlot, sizeof(SENTRYONE_KEY_SLOT));
             if (!req->Commit) {
                 transformKey = v->TransformKey;
                 v->TransformKey = NULL;
@@ -913,8 +1163,11 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                 v->TransformPhysicalLength = 0;
                 v->TransformUsableLength = 0;
                 v->TransformKdfIterations = 0;
+                v->TransformHasRecoveryKey = FALSE;
                 RtlSecureZeroMemory(v->TransformSalt, sizeof(v->TransformSalt));
                 RtlSecureZeroMemory(v->TransformVerifier, sizeof(v->TransformVerifier));
+                RtlSecureZeroMemory(&v->TransformPasswordSlot, sizeof(v->TransformPasswordSlot));
+                RtlSecureZeroMemory(&v->TransformRecoverySlot, sizeof(v->TransformRecoverySlot));
                 v->TransitionInProgress = FALSE;
             }
             status = STATUS_SUCCESS;
@@ -931,15 +1184,13 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                 // Commit: write (Protect) or wipe (Unprotect) dual checksummed tail headers.
                 // If header I/O fails, keep the session active so user-mode can roll back and abort.
                 if (isProtect) {
-                    status = WriteOnDiskHeader(
+                    status = WriteOnDiskHeaderV4(
                         v,
-                        TRUE,
                         physicalLength,
                         usableLength,
                         SENTRYONE_HDR_FLAG_ENCRYPTED | (sparseMode ? SENTRYONE_HDR_FLAG_SPARSE : 0),
-                        iterations,
-                        salt,
-                        verifier
+                        &passwordSlot,
+                        hasRecoveryKey ? &recoverySlot : NULL
                     );
                 }
                 else {
@@ -955,9 +1206,19 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                         v->TransformKey = NULL;
                         v->PhysicalLength = physicalLength;
                         v->UsableLength = usableLength;
-                        v->KdfIterations = iterations;
-                        RtlCopyMemory(v->KeySalt, salt, SENTRYONE_SALT_SIZE);
-                        RtlCopyMemory(v->KeyVerifier, verifier, SENTRYONE_KEY_VERIFIER_SIZE);
+                        v->HeaderVersion = SENTRYONE_HEADER_VER;
+                        v->KdfIterations = passwordSlot.KdfIterations;
+                        RtlZeroMemory(v->KeySalt, sizeof(v->KeySalt));
+                        RtlZeroMemory(v->KeyVerifier, sizeof(v->KeyVerifier));
+                        RtlCopyMemory(&v->PasswordSlot, &passwordSlot, sizeof(SENTRYONE_KEY_SLOT));
+                        if (hasRecoveryKey) {
+                            RtlCopyMemory(&v->RecoverySlot, &recoverySlot, sizeof(SENTRYONE_KEY_SLOT));
+                            v->HasRecoveryKey = TRUE;
+                        }
+                        else {
+                            RtlZeroMemory(&v->RecoverySlot, sizeof(SENTRYONE_KEY_SLOT));
+                            v->HasRecoveryKey = FALSE;
+                        }
                         v->HasKey = TRUE;
                         v->SparseMode = sparseMode;
                         v->HeaderProbed = TRUE;
@@ -970,10 +1231,14 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                         v->TransformKey = NULL;
                         v->HasKey = FALSE;
                         v->SparseMode = FALSE;
+                        v->HeaderVersion = 0;
+                        v->HasRecoveryKey = FALSE;
                         v->KdfIterations = 0;
                         v->UsableLength = 0;
                         RtlSecureZeroMemory(v->KeySalt, sizeof(v->KeySalt));
                         RtlSecureZeroMemory(v->KeyVerifier, sizeof(v->KeyVerifier));
+                        RtlSecureZeroMemory(&v->PasswordSlot, sizeof(v->PasswordSlot));
+                        RtlSecureZeroMemory(&v->RecoverySlot, sizeof(v->RecoverySlot));
                         v->State = SentryOneStateUnprotected;
                     }
                     v->TransformActive = FALSE;
@@ -981,8 +1246,11 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                     v->TransformPhysicalLength = 0;
                     v->TransformUsableLength = 0;
                     v->TransformKdfIterations = 0;
+                    v->TransformHasRecoveryKey = FALSE;
                     RtlSecureZeroMemory(v->TransformSalt, sizeof(v->TransformSalt));
                     RtlSecureZeroMemory(v->TransformVerifier, sizeof(v->TransformVerifier));
+                    RtlSecureZeroMemory(&v->TransformPasswordSlot, sizeof(v->TransformPasswordSlot));
+                    RtlSecureZeroMemory(&v->TransformRecoverySlot, sizeof(v->TransformRecoverySlot));
                     v->TransitionInProgress = FALSE;
                     KeReleaseSpinLock(&v->StateLock, oldIrql);
 
@@ -998,6 +1266,8 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 
         RtlSecureZeroMemory(salt, sizeof(salt));
         RtlSecureZeroMemory(verifier, sizeof(verifier));
+        RtlSecureZeroMemory(&passwordSlot, sizeof(passwordSlot));
+        RtlSecureZeroMemory(&recoverySlot, sizeof(recoverySlot));
         IoReleaseRemoveLock(&v->RemoveLock, Irp);
         break;
     }
@@ -1076,8 +1346,11 @@ NTSTATUS DispatchCreateClose(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                         v->TransformPhysicalLength = 0;
                         v->TransformUsableLength = 0;
                         v->TransformKdfIterations = 0;
+                        v->TransformHasRecoveryKey = FALSE;
                         RtlSecureZeroMemory(v->TransformSalt, sizeof(v->TransformSalt));
                         RtlSecureZeroMemory(v->TransformVerifier, sizeof(v->TransformVerifier));
+                        RtlSecureZeroMemory(&v->TransformPasswordSlot, sizeof(v->TransformPasswordSlot));
+                        RtlSecureZeroMemory(&v->TransformRecoverySlot, sizeof(v->TransformRecoverySlot));
                         v->TransitionInProgress = FALSE;
                     }
                     KeReleaseSpinLock(&v->StateLock, stIrql);
@@ -1091,6 +1364,7 @@ NTSTATUS DispatchCreateClose(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                     PCONTROL_HANDLE_CONTEXT handleCtx = (PCONTROL_HANDLE_CONTEXT)irpSp->FileObject->FsContext;
                     irpSp->FileObject->FsContext = NULL;
                     RtlSecureZeroMemory(handleCtx->Nonce, sizeof(handleCtx->Nonce));
+                    RtlSecureZeroMemory(handleCtx->RecoveryNonce, sizeof(handleCtx->RecoveryNonce));
                     ExFreePoolWithTag(handleCtx, SENTRYONE_POOL_TAG);
                 }
             }
@@ -1225,6 +1499,38 @@ NTSTATUS UnmaskAndConsumeSessionPassphrase(
         }
         *OutPassphraseLen = Req->PassphraseLength;
         RtlSecureZeroMemory(HandleCtx->Nonce, sizeof(HandleCtx->Nonce));
+        RtlSecureZeroMemory(HandleCtx->RecoveryNonce, sizeof(HandleCtx->RecoveryNonce));
+        HandleCtx->NonceValid = FALSE;
+        status = STATUS_SUCCESS;
+    }
+    KeReleaseSpinLock(&HandleCtx->Lock, oldIrql);
+
+    return status;
+}
+
+NTSTATUS UnmaskAndConsumeSessionRecoveryKey(
+    _In_opt_ PCONTROL_HANDLE_CONTEXT HandleCtx,
+    _In_ ULONGLONG SessionId,
+    _In_reads_bytes_(SENTRYONE_RECOVERY_KEY_SIZE) const UCHAR* MaskedRecoveryKey,
+    _Out_writes_bytes_(SENTRYONE_RECOVERY_KEY_SIZE) PUCHAR OutRecoveryKey
+)
+{
+    RtlZeroMemory(OutRecoveryKey, SENTRYONE_RECOVERY_KEY_SIZE);
+
+    if (HandleCtx == NULL || MaskedRecoveryKey == NULL) {
+        return STATUS_INVALID_HANDLE;
+    }
+
+    KIRQL oldIrql;
+    NTSTATUS status = STATUS_ACCESS_DENIED;
+
+    KeAcquireSpinLock(&HandleCtx->Lock, &oldIrql);
+    if (HandleCtx->NonceValid && SessionId != 0 && SessionId == HandleCtx->SessionId) {
+        for (ULONG i = 0; i < SENTRYONE_RECOVERY_KEY_SIZE; i++) {
+            OutRecoveryKey[i] = MaskedRecoveryKey[i] ^ HandleCtx->RecoveryNonce[i];
+        }
+        RtlSecureZeroMemory(HandleCtx->Nonce, sizeof(HandleCtx->Nonce));
+        RtlSecureZeroMemory(HandleCtx->RecoveryNonce, sizeof(HandleCtx->RecoveryNonce));
         HandleCtx->NonceValid = FALSE;
         status = STATUS_SUCCESS;
     }
