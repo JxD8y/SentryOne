@@ -101,7 +101,13 @@
         return STATUS_INVALID_DEVICE_STATE;
     }
 
-    if (!VolExt->VolumeStarted || VolExt->PhysicalDeviceObject == NULL) {
+    KIRQL oldIrql;
+    BOOLEAN started = FALSE;
+    KeAcquireSpinLock(&VolExt->StateLock, &oldIrql);
+    started = VolExt->VolumeStarted;
+    KeReleaseSpinLock(&VolExt->StateLock, oldIrql);
+
+    if (!started || VolExt->PhysicalDeviceObject == NULL) {
         return STATUS_DEVICE_NOT_READY;
     }
 
@@ -158,6 +164,9 @@
     if (status == STATUS_PENDING) {
         KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
         status = iosb.Status;
+    }
+    if (NT_SUCCESS(status) && iosb.Information != (ULONG_PTR)Length) {
+        return STATUS_DATA_ERROR;
     }
     return status;
 }

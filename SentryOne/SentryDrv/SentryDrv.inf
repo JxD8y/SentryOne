@@ -7,7 +7,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Volume
 ClassGuid   = {71a27cdd-812a-11d0-bec7-08002be2092f}
 Provider    = %ManufacturerName%
-DriverVer   =
+DriverVer   = 12/26/2026,1.0.0.0
 CatalogFile = SentryDrv.cat
 PnpLockdown = 1
 
@@ -50,7 +50,7 @@ ErrorControl   = 1                  ; SERVICE_ERROR_NORMAL
 LoadOrderGroup = "PnP Filter"
 
 [Strings]
-ManufacturerName = "<Your manufacturer name>" ;TODO: Replace with your manufacturer name
+ManufacturerName = "SentryOne"
 DiskName         = "SentryDrv Source Disk"
 ServiceName      = "SentryDrv"
 ServiceDesc      = "SentryDrv Upper Volume Filter Driver"

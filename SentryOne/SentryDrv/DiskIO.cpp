@@ -1,4 +1,5 @@
 #include "DiskIO.h"
+#include "Ioctl.h"
 
 static BOOLEAN IsValidProtectedIoRange(
     _In_ LARGE_INTEGER ByteOffset,
@@ -53,12 +54,19 @@ NTSTATUS ReadCompletionRoutine(
                 // Current stack location still holds the logical ByteOffset
                 PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
                 ULONGLONG logicalOffset = (ULONGLONG)irpSp->Parameters.Read.ByteOffset.QuadPart;
-                ULONG bytesRead = (ULONG)Irp->IoStatus.Information;
+                ULONG mdlByteCount = MmGetMdlByteCount(Irp->MdlAddress);
 
-                NTSTATUS decStatus = XtsTransformBuffer(ctx->CryptoKey, dataBuf, bytesRead, logicalOffset, FALSE);
-                if (!NT_SUCCESS(decStatus)) {
-                    Irp->IoStatus.Status = decStatus;
+                if (Irp->IoStatus.Information > (ULONG_PTR)mdlByteCount) {
+                    Irp->IoStatus.Status = STATUS_DATA_ERROR;
                     Irp->IoStatus.Information = 0;
+                }
+                else {
+                    ULONG bytesRead = (ULONG)Irp->IoStatus.Information;
+                    NTSTATUS decStatus = XtsTransformBuffer(ctx->CryptoKey, dataBuf, bytesRead, logicalOffset, FALSE);
+                    if (!NT_SUCCESS(decStatus)) {
+                        Irp->IoStatus.Status = decStatus;
+                        Irp->IoStatus.Information = 0;
+                    }
                 }
             }
         }
@@ -122,10 +130,9 @@ NTSTATUS DispatchRead(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 
     if (state == SentryOneStateUnprotected || readLen == 0) {
         ReleaseCryptoKey(keyCtx);
-        IoSkipCurrentIrpStackLocation(Irp);
-        NTSTATUS status = IoCallDriver(volExt->LowerDeviceObject, Irp);
-        IoReleaseRemoveLock(&volExt->RemoveLock, Irp);
-        return status;
+        IoCopyCurrentIrpStackLocationToNext(Irp);
+        IoSetCompletionRoutine(Irp, RemoveLockCompletionRoutine, NULL, TRUE, TRUE, TRUE);
+        return IoCallDriver(volExt->LowerDeviceObject, Irp);
     }
 
     if (keyCtx == NULL || Irp->MdlAddress == NULL ||
@@ -232,13 +239,13 @@ NTSTATUS DispatchWrite(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
     ULONG writeLen = irpSp->Parameters.Write.Length;
     if (state == SentryOneStateUnprotected || writeLen == 0) {
         ReleaseCryptoKey(keyCtx);
-        IoSkipCurrentIrpStackLocation(Irp);
-        NTSTATUS status = IoCallDriver(volExt->LowerDeviceObject, Irp);
-        IoReleaseRemoveLock(&volExt->RemoveLock, Irp);
-        return status;
+        IoCopyCurrentIrpStackLocationToNext(Irp);
+        IoSetCompletionRoutine(Irp, RemoveLockCompletionRoutine, NULL, TRUE, TRUE, TRUE);
+        return IoCallDriver(volExt->LowerDeviceObject, Irp);
     }
 
     if (keyCtx == NULL || Irp->MdlAddress == NULL ||
+        MmGetMdlByteCount(Irp->MdlAddress) < writeLen ||
         !IsValidProtectedIoRange(irpSp->Parameters.Write.ByteOffset, writeLen)) {
         ReleaseCryptoKey(keyCtx);
         NTSTATUS failStatus = (keyCtx == NULL) ? STATUS_ACCESS_DENIED : STATUS_INVALID_PARAMETER;
