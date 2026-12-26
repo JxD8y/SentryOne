@@ -1,5 +1,34 @@
 #include "Ioctl.h"
 
+static BOOLEAN IsSystemDriveVolume(_In_ PVOLUME_FILTER_EXTENSION VolExt)
+{
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return FALSE;
+    }
+
+    WCHAR sysDrive = SharedUserData->NtSystemRoot[0];
+    if (sysDrive >= L'a' && sysDrive <= L'z') {
+        sysDrive = (WCHAR)(sysDrive - L'a' + L'A');
+    }
+    if (sysDrive < L'A' || sysDrive > L'Z') {
+        return FALSE;
+    }
+
+    WCHAR mountPoint[SENTRYONE_MOUNT_POINT_LEN] = { 0 };
+    if (!NT_SUCCESS(QueryVolumeMountPoint(VolExt, mountPoint, SENTRYONE_MOUNT_POINT_LEN))) {
+        return FALSE;
+    }
+
+    WCHAR volDrive = mountPoint[0];
+    if (volDrive >= L'a' && volDrive <= L'z') {
+        volDrive = (WCHAR)(volDrive - L'a' + L'A');
+    }
+
+    return (volDrive == sysDrive && mountPoint[1] == L':' &&
+            (mountPoint[2] == L'\0' ||
+             ((mountPoint[2] == L'\\' || mountPoint[2] == L'/') && mountPoint[3] == L'\0')));
+}
+
 NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 {
     PCONTROL_DEVICE_EXTENSION ctrlExt = (PCONTROL_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
@@ -187,6 +216,11 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
         status = UnmaskAndConsumeSessionPassphrase(req, passphrase, &passphraseLen);
         RtlSecureZeroMemory(sysBuf, inLen);
 
+        if (NT_SUCCESS(status) && IsSystemDriveVolume(v)) {
+            RtlSecureZeroMemory(passphrase, sizeof(passphrase));
+            status = STATUS_ACCESS_DENIED;
+        }
+
         if (NT_SUCCESS(status)) {
             KIRQL oldIrql;
             BOOLEAN transitionStarted = FALSE;
@@ -351,6 +385,12 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
         PSENTRYONE_VOLUME_OP_REQUEST req = (PSENTRYONE_VOLUME_OP_REQUEST)sysBuf;
         PVOLUME_FILTER_EXTENSION v = FindVolumeById(req->VolumeId, Irp);
         if (!v) { status = STATUS_NOT_FOUND; break; }
+
+        if (IsSystemDriveVolume(v)) {
+            IoReleaseRemoveLock(&v->RemoveLock, Irp);
+            status = STATUS_ACCESS_DENIED;
+            break;
+        }
 
         PSENTRYONE_CRYPTO_KEY oldKey = NULL;
         KIRQL oldIrql;

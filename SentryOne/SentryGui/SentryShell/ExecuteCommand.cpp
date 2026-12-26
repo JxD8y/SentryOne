@@ -63,16 +63,11 @@ public:
     // IObjectWithSelection
     STDMETHODIMP SetSelection(IShellItemArray* psia) override
     {
-        if (m_Selection)
-        {
-            m_Selection->Release();
-            m_Selection = nullptr;
-        }
         if (psia)
-        {
-            m_Selection = psia;
-            m_Selection->AddRef();
-        }
+            psia->AddRef();
+        if (m_Selection)
+            m_Selection->Release();
+        m_Selection = psia;
         return S_OK;
     }
 
@@ -119,7 +114,7 @@ public:
                     if (state == SentryOneStateProtectedLocked)
                     {
                         WCHAR args[64];
-                        StringCchPrintfW(args, ARRAYSIZE(args), L"--unlock \"%s\" --open-after", root);
+                        StringCchPrintfW(args, ARRAYSIZE(args), L"--unlock %s --open-after", root);
                         LaunchSentryGui(args, true);
                     }
                     else

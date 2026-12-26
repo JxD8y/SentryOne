@@ -275,14 +275,36 @@ static bool RegisterShellExtension(bool install)
 
 static bool ExecuteLockVolume(const SENTRYONE_VOLUME_INFO& vol)
 {
-    DWORD err = ERROR_SUCCESS;
-    AddLog("[DRV] Dismounting " + WideToUtf8(vol.MountPoint[0] ? vol.MountPoint : vol.DeviceName) + "...");
-    if (!SentryClient::DismountVolume(vol, &err))
+    if (SentryClient::IsSystemDrive(vol.MountPoint))
     {
-        AddLog("[WARN] Dismount returned: " + SentryClient::FormatWin32Error(err));
+        g_App.StatusMessage = "Locking the Windows system drive is blocked.";
+        g_App.StatusIsError = true;
+        g_App.StatusIsSuccess = false;
+        AddLog("[ERR] " + g_App.StatusMessage);
+        return false;
     }
 
-    if (!SentryClient::LockVolume(vol.VolumeId, &err))
+    DWORD err = ERROR_SUCCESS;
+    HANDLE hLockedVol = INVALID_HANDLE_VALUE;
+    AddLog("[DRV] Locking and dismounting " + WideToUtf8(vol.MountPoint[0] ? vol.MountPoint : vol.DeviceName) + "...");
+    if (!SentryClient::LockAndDismountVolume(vol, &hLockedVol, &err))
+    {
+        g_App.StatusMessage = "Could not lock and dismount volume (close open files/windows on this drive): " + SentryClient::FormatWin32Error(err);
+        g_App.StatusIsError = true;
+        g_App.StatusIsSuccess = false;
+        AddLog("[ERR] " + g_App.StatusMessage);
+        return false;
+    }
+
+    bool ok = SentryClient::LockVolume(vol.VolumeId, &err);
+    if (hLockedVol != INVALID_HANDLE_VALUE)
+    {
+        DWORD br = 0;
+        DeviceIoControl(hLockedVol, FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, &br, nullptr);
+        CloseHandle(hLockedVol);
+    }
+
+    if (!ok)
     {
         g_App.StatusMessage = "Lock failed: " + SentryClient::FormatWin32Error(err);
         g_App.StatusIsError = true;
@@ -519,12 +541,15 @@ static void RenderManagerCard(float cardWidth, float cardHeight)
 
                 float btnX = cardWidth - 210.0f;
                 ImGui::SameLine(btnX);
+                bool isSysDrive = SentryClient::IsSystemDrive(vol.MountPoint);
                 if (vol.State == SentryOneStateUnprotected)
                 {
+                    ImGui::BeginDisabled(isSysDrive);
                     PushAccentButtonColors();
-                    if (ImGui::SmallButton("Protect"))
+                    if (ImGui::SmallButton(isSysDrive ? "System" : "Protect"))
                         SwitchToVolumeMode(AppMode::Protect, vol);
                     ImGui::PopStyleColor(3);
+                    ImGui::EndDisabled();
                 }
                 else if (vol.State == SentryOneStateProtectedLocked)
                 {
@@ -535,10 +560,12 @@ static void RenderManagerCard(float cardWidth, float cardHeight)
                 }
                 else
                 {
+                    ImGui::BeginDisabled(isSysDrive);
                     PushSecondaryButtonColors();
                     if (ImGui::SmallButton("Lock"))
                         ExecuteLockVolume(vol);
                     ImGui::PopStyleColor(3);
+                    ImGui::EndDisabled();
                     ImGui::SameLine();
                     PushDangerButtonColors();
                     if (ImGui::SmallButton("Unprotect"))

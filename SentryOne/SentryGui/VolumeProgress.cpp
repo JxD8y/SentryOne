@@ -94,15 +94,43 @@ namespace SentryProgress
                _wcsicmp(name, L"Config.Msi") == 0;
     }
 
+    static bool NormalizeMountRoot(LPCWSTR mountPoint, std::wstring& outRoot)
+    {
+        outRoot.clear();
+        if (!mountPoint || !mountPoint[0])
+            return false;
+
+        WCHAR driveRoot[4] = {};
+        if (SentryClient::NormalizeDriveRoot(mountPoint, driveRoot))
+        {
+            outRoot = driveRoot;
+            return true;
+        }
+
+        // Folder-mounted volume (e.g., C:\Mount\Vol)
+        outRoot = mountPoint;
+        if (outRoot.back() != L'\\' && outRoot.back() != L'/')
+            outRoot += L'\\';
+        return true;
+    }
+
     static bool CollectFilesRecursive(
         const std::wstring& rootDir,
         const std::wstring& relDir,
         std::vector<FileEntry>& outFiles,
         ULONGLONG& outTotalBytes,
-        ProgressDialogGuard& dlg)
+        ProgressDialogGuard& dlg,
+        bool& outCancelled,
+        DWORD& outError)
     {
+        outCancelled = false;
+        outError = ERROR_SUCCESS;
+
         if (dlg.Cancelled())
+        {
+            outCancelled = true;
             return false;
+        }
 
         std::wstring searchPath = rootDir;
         if (!relDir.empty())
@@ -115,13 +143,20 @@ namespace SentryProgress
         WIN32_FIND_DATAW fd = {};
         HANDLE hFind = FindFirstFileW(searchPath.c_str(), &fd);
         if (hFind == INVALID_HANDLE_VALUE)
-            return true;
+        {
+            DWORD err = GetLastError();
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_NO_MORE_FILES)
+                return true;
+            outError = err;
+            return false;
+        }
 
         do
         {
             if (dlg.Cancelled())
             {
                 FindClose(hFind);
+                outCancelled = true;
                 return false;
             }
 
@@ -137,7 +172,7 @@ namespace SentryProgress
             {
                 if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
                     continue;
-                if (!CollectFilesRecursive(rootDir, relPath, outFiles, outTotalBytes, dlg))
+                if (!CollectFilesRecursive(rootDir, relPath, outFiles, outTotalBytes, dlg, outCancelled, outError))
                 {
                     FindClose(hFind);
                     return false;
@@ -345,11 +380,18 @@ namespace SentryProgress
         size_t passphraseLen)
     {
         VolumeMigrationResult result;
-        WCHAR driveRoot[4] = {};
-        bool hasMount = SentryClient::NormalizeDriveRoot(vol.MountPoint, driveRoot);
+        if (isProtect && SentryClient::IsSystemDrive(vol.MountPoint))
+        {
+            result.ErrorCode = ERROR_ACCESS_DENIED;
+            result.Message = "Protecting the Windows system drive is blocked to prevent an unbootable system.";
+            return result;
+        }
+
+        std::wstring mountRoot;
+        bool hasMount = NormalizeMountRoot(vol.MountPoint, mountRoot);
 
         std::wstring title = isProtect ? L"SentryOne — Protecting Drive " : L"SentryOne — Removing Protection from ";
-        title += hasMount ? driveRoot : vol.DeviceName;
+        title += hasMount ? mountRoot : vol.DeviceName;
 
         std::wstring phase1Label = isProtect ? L"Backing up existing files before encryption..." : L"Decrypting and staging existing files...";
         std::wstring phase2Label = isProtect ? L"Encrypting files with AES-256-XTS..." : L"Restoring plaintext files...";
@@ -362,10 +404,15 @@ namespace SentryProgress
 
         if (hasMount)
         {
-            if (!CollectFilesRecursive(driveRoot, L"", files, totalBytes, dlg))
+            bool scanCancelled = false;
+            DWORD scanErr = ERROR_SUCCESS;
+            if (!CollectFilesRecursive(mountRoot, L"", files, totalBytes, dlg, scanCancelled, scanErr))
             {
-                result.Cancelled = true;
-                result.Message = "Operation cancelled before modifying the volume.";
+                result.Cancelled = scanCancelled;
+                result.ErrorCode = scanErr;
+                result.Message = scanCancelled
+                    ? "Operation cancelled before modifying the volume."
+                    : ("Failed while scanning volume files (no files were modified): " + SentryClient::FormatWin32Error(scanErr));
                 return result;
             }
         }
@@ -378,7 +425,7 @@ namespace SentryProgress
         if (!files.empty())
         {
             std::string stageErr;
-            if (!CreateStagingDir(driveRoot, totalBytes, stagingDir, stageErr))
+            if (!CreateStagingDir(mountRoot.c_str(), totalBytes, stagingDir, stageErr))
             {
                 result.ErrorCode = ERROR_DISK_FULL;
                 result.Message = stageErr;
@@ -388,7 +435,7 @@ namespace SentryProgress
             // Phase 1: Copy files off volume before switching header state
             for (const auto& f : files)
             {
-                std::wstring src = std::wstring(driveRoot) + f.RelativePath;
+                std::wstring src = mountRoot + f.RelativePath;
                 std::wstring dst = stagingDir + L"\\" + f.RelativePath;
                 bool cancelled = false;
                 DWORD copyErr = ERROR_SUCCESS;
@@ -414,18 +461,34 @@ namespace SentryProgress
             return result;
         }
 
-        // Switch driver protection state
+        // Switch driver protection state under an exclusive volume lock + dismount
         dlg.Update(bytesDone, totalWork,
             isProtect ? L"Writing encrypted volume header..." : L"Removing volume encryption header...",
             vol.DeviceName);
 
+        HANDLE hLockedVol = INVALID_HANDLE_VALUE;
         DWORD dismountErr = ERROR_SUCCESS;
-        SentryClient::DismountVolume(vol, &dismountErr);
+        if (!SentryClient::LockAndDismountVolume(vol, &hLockedVol, &dismountErr))
+        {
+            if (!stagingDir.empty()) RemoveDirectoryTree(stagingDir);
+            result.ErrorCode = dismountErr;
+            result.Message = "Could not lock and dismount the volume (close open apps/Explorer windows on this drive and retry): " +
+                             SentryClient::FormatWin32Error(dismountErr);
+            return result;
+        }
 
         DWORD opErr = ERROR_SUCCESS;
         bool opOk = isProtect
             ? SentryClient::ProtectVolume(vol.VolumeId, passphraseUtf8, passphraseLen, &opErr)
             : SentryClient::UnprotectVolume(vol.VolumeId, &opErr);
+
+        if (hLockedVol != INVALID_HANDLE_VALUE)
+        {
+            DWORD br = 0;
+            DeviceIoControl(hLockedVol, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &br, nullptr);
+            DeviceIoControl(hLockedVol, FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, &br, nullptr);
+            CloseHandle(hLockedVol);
+        }
 
         if (!opOk)
         {
@@ -436,14 +499,12 @@ namespace SentryProgress
             return result;
         }
 
-        SentryClient::DismountVolume(vol, nullptr);
         SentryClient::NotifyShellDriveChanged(vol.MountPoint);
 
         // Phase 2: Write files back if the mounted filesystem is writable
         if (!files.empty())
         {
-            std::wstring probeDir = driveRoot;
-            DWORD attrs = GetFileAttributesW(probeDir.c_str());
+            DWORD attrs = GetFileAttributesW(mountRoot.c_str());
             if (attrs == INVALID_FILE_ATTRIBUTES)
             {
                 // Keep backup safe — raw volume header offset shifted by 4KB so filesystem needs reformatting
@@ -462,7 +523,7 @@ namespace SentryProgress
             for (const auto& f : files)
             {
                 std::wstring src = stagingDir + L"\\" + f.RelativePath;
-                std::wstring dst = std::wstring(driveRoot) + f.RelativePath;
+                std::wstring dst = mountRoot + f.RelativePath;
                 bool cancelled = false;
                 DWORD copyErr = ERROR_SUCCESS;
 
