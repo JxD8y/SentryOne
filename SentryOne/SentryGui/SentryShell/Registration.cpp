@@ -76,7 +76,8 @@ static void UnregisterClsid(REFCLSID clsid)
 STDAPI DllRegisterServer()
 {
     WCHAR dllPath[MAX_PATH + 1] = {};
-    if (!GetModuleFileNameW(g_hModule, dllPath, MAX_PATH))
+    DWORD pathLen = GetModuleFileNameW(g_hModule, dllPath, MAX_PATH);
+    if (pathLen == 0 || pathLen >= MAX_PATH)
         return E_FAIL;
 
     if (!RegisterClsid(CLSID_SentryLockedOverlay, L"SentryOne Locked Volume Overlay", dllPath) ||
@@ -88,21 +89,22 @@ STDAPI DllRegisterServer()
     }
 
     WCHAR guidStr[64];
+    bool ok = true;
 
     // 1. Icon Overlays (leading spaces place them high in Windows' 15-overlay priority list)
     StringFromGUID2(CLSID_SentryLockedOverlay, guidStr, ARRAYSIZE(guidStr));
-    SetRegString(HKEY_LOCAL_MACHINE,
+    ok &= SetRegString(HKEY_LOCAL_MACHINE,
         L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ShellIconOverlayIdentifiers\\   SentryOneLocked",
         nullptr, guidStr);
 
     StringFromGUID2(CLSID_SentryUnlockedOverlay, guidStr, ARRAYSIZE(guidStr));
-    SetRegString(HKEY_LOCAL_MACHINE,
+    ok &= SetRegString(HKEY_LOCAL_MACHINE,
         L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ShellIconOverlayIdentifiers\\   SentryOneUnlocked",
         nullptr, guidStr);
 
     // 2. Drive Context Menu Handler
     StringFromGUID2(CLSID_SentryContextMenu, guidStr, ARRAYSIZE(guidStr));
-    SetRegString(HKEY_CLASSES_ROOT,
+    ok &= SetRegString(HKEY_CLASSES_ROOT,
         L"Drive\\shellex\\ContextMenuHandlers\\SentryOne",
         nullptr, guidStr);
 
@@ -111,13 +113,16 @@ STDAPI DllRegisterServer()
     if (ReadRegString(HKEY_CLASSES_ROOT, L"Drive\\shell", nullptr, prevVerb, ARRAYSIZE(prevVerb)) &&
         _wcsicmp(prevVerb, L"SentryOneOpen") != 0)
     {
-        SetRegString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\SentryOne", L"PreviousDriveDefaultVerb", prevVerb);
+        ok &= SetRegString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\SentryOne", L"PreviousDriveDefaultVerb", prevVerb);
     }
 
     StringFromGUID2(CLSID_SentryOpenCommand, guidStr, ARRAYSIZE(guidStr));
-    SetRegString(HKEY_CLASSES_ROOT, L"Drive\\shell\\SentryOneOpen", nullptr, L"Open");
-    SetRegString(HKEY_CLASSES_ROOT, L"Drive\\shell\\SentryOneOpen\\command", L"DelegateExecute", guidStr);
-    SetRegString(HKEY_CLASSES_ROOT, L"Drive\\shell", nullptr, L"SentryOneOpen");
+    ok &= SetRegString(HKEY_CLASSES_ROOT, L"Drive\\shell\\SentryOneOpen", L"ProgrammaticAccessOnly", L"");
+    ok &= SetRegString(HKEY_CLASSES_ROOT, L"Drive\\shell\\SentryOneOpen\\command", L"DelegateExecute", guidStr);
+    ok &= SetRegString(HKEY_CLASSES_ROOT, L"Drive\\shell", nullptr, L"SentryOneOpen");
+
+    if (!ok)
+        return E_FAIL;
 
     // Create world-readable VolumeStates key (written by elevated SentryGui.exe)
     HKEY hStates = nullptr;
@@ -140,7 +145,7 @@ STDAPI DllUnregisterServer()
     RegDeleteTreeW(HKEY_CLASSES_ROOT, L"Drive\\shellex\\ContextMenuHandlers\\SentryOne");
     RegDeleteTreeW(HKEY_CLASSES_ROOT, L"Drive\\shell\\SentryOneOpen");
 
-    // Restore previous Drive default verb if one was recorded
+    // Restore previous Drive default verb if one was recorded and clean up backup value
     WCHAR prevVerb[128] = {};
     if (ReadRegString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\SentryOne", L"PreviousDriveDefaultVerb", prevVerb, ARRAYSIZE(prevVerb)) &&
         prevVerb[0] != L'\0')
@@ -155,6 +160,13 @@ STDAPI DllUnregisterServer()
             RegDeleteValueW(hShell, nullptr);
             RegCloseKey(hShell);
         }
+    }
+
+    HKEY hSentry = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\SentryOne", 0, KEY_WRITE, &hSentry) == ERROR_SUCCESS)
+    {
+        RegDeleteValueW(hSentry, L"PreviousDriveDefaultVerb");
+        RegCloseKey(hSentry);
     }
 
     UnregisterClsid(CLSID_SentryLockedOverlay);
