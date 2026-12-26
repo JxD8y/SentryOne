@@ -1,5 +1,17 @@
 ;
 ; SentryDrv.inf
+; Standalone (DefaultInstall / HINF) installation INF for the
+; SentryDrv Volume class upper filter driver.
+;
+; Manual install (elevated):
+;   Right-click SentryDrv.inf -> Install
+;   or: rundll32.exe setupapi.dll,InstallHinfSection DefaultInstall.NTamd64 132 SentryDrv.inf
+;
+; Manual uninstall (elevated):
+;   rundll32.exe setupapi.dll,InstallHinfSection DefaultUninstall.NTamd64 132 SentryDrv.inf
+;
+; Keep SentryDrv.sys in the same folder as this INF.
+; A reboot is required after installing or uninstalling a boot-start Volume filter.
 ;
 
 [Version]
@@ -12,33 +24,76 @@ CatalogFile = SentryDrv.cat
 PnpLockdown = 1
 
 [DestinationDirs]
-DefaultDestDir      = 12 ;; 12: is system32/drivers
+DefaultDestDir      = 12 ; %SystemRoot%\System32\drivers
 SentryDrv.CopyFiles = 12
 
 [SourceDisksNames]
-1 = %DiskName%,,,""
+1 = %DiskName%,,,
 
 [SourceDisksFiles]
 SentryDrv.sys = 1,,
 
 ;;
-;; Default install sections (Class filters use DefaultInstall rather than Manufacturer/Models)
+;; Standalone / HINF Install Sections
+;; Explicit architecture sections are used (instead of $ARCH$) so the INF
+;; works directly without WDK StampInf preprocessing.
 ;;
 
-[DefaultInstall.NT$ARCH$]
+[DefaultInstall.NTamd64]
 OptionDesc = %ServiceDesc%
 CopyFiles  = SentryDrv.CopyFiles
 AddReg     = SentryDrv.AddReg
 
-[DefaultInstall.NT$ARCH$.Services]
+[DefaultInstall.NTamd64.Services]
 AddService = %ServiceName%,,SentryDrv.Service
 
+[DefaultInstall.NTarm64]
+OptionDesc = %ServiceDesc%
+CopyFiles  = SentryDrv.CopyFiles
+AddReg     = SentryDrv.AddReg
+
+[DefaultInstall.NTarm64.Services]
+AddService = %ServiceName%,,SentryDrv.Service
+
+;;
+;; Standalone / HINF Uninstall Sections
+;; Removes only "SentryDrv" from Volume UpperFilters (0x00018002)
+;; without disturbing other Volume class filters (e.g. fvevol, volsnap).
+;;
+
+[DefaultUninstall.NTamd64]
+LegacyUninstall = 1
+DelReg          = SentryDrv.DelReg
+DelFiles        = SentryDrv.DelFiles
+
+[DefaultUninstall.NTamd64.Services]
+DelService = %ServiceName%,0x00000200 ; SPSVCINST_STOPSERVICE
+
+[DefaultUninstall.NTarm64]
+LegacyUninstall = 1
+DelReg          = SentryDrv.DelReg
+DelFiles        = SentryDrv.DelFiles
+
+[DefaultUninstall.NTarm64.Services]
+DelService = %ServiceName%,0x00000200 ; SPSVCINST_STOPSERVICE
+
+;;
+;; File, Registry & Service Directives
+;;
+
 [SentryDrv.CopyFiles]
-SentryDrv.sys
+SentryDrv.sys,,,0x00004000 ; COPYFLG_IN_USE_TRY_RENAME
+
+[SentryDrv.DelFiles]
+SentryDrv.sys,,,0x00000001 ; DELFLG_IN_USE
 
 [SentryDrv.AddReg]
-; Append "SentryDrv" to the Volume class UpperFilters REG_MULTI_SZ
+; Append "SentryDrv" to the Volume class UpperFilters REG_MULTI_SZ (0x00010008 = MULTI_SZ | APPEND)
 HKLM, System\CurrentControlSet\Control\Class\{71a27cdd-812a-11d0-bec7-08002be2092f}, UpperFilters, 0x00010008, %ServiceName%
+
+[SentryDrv.DelReg]
+; Delete only "SentryDrv" from Volume class UpperFilters (0x00018002 = FLG_DELREG_MULTI_SZ_DELSTRING)
+HKLM, System\CurrentControlSet\Control\Class\{71a27cdd-812a-11d0-bec7-08002be2092f}, UpperFilters, 0x00018002, %ServiceName%
 
 [SentryDrv.Service]
 DisplayName    = %ServiceName%
