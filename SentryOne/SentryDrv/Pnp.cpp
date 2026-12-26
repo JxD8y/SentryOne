@@ -41,12 +41,46 @@
 
         // Now that the volume is started, probe physical offset 0 for our header
         if (NT_SUCCESS(status)) {
+            KIRQL startIrql;
+            KeAcquireSpinLock(&volExt->StateLock, &startIrql);
             volExt->VolumeStarted = TRUE;
+            KeReleaseSpinLock(&volExt->StateLock, startIrql);
             ProbeOnDiskHeader(volExt);
         }
 
         Irp->IoStatus.Status = status;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        IoReleaseRemoveLock(&volExt->RemoveLock, Irp);
+        return status;
+    }
+
+    case IRP_MN_SURPRISE_REMOVAL: {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&g_VolumeListLock, &oldIrql);
+        if (volExt->InVolumeList) {
+            RemoveEntryList(&volExt->ListEntry);
+            volExt->InVolumeList = FALSE;
+        }
+        KeReleaseSpinLock(&g_VolumeListLock, oldIrql);
+
+        PSENTRYONE_CRYPTO_KEY oldKey = NULL;
+        KeAcquireSpinLock(&volExt->StateLock, &oldIrql);
+        volExt->VolumeStarted = FALSE;
+        oldKey = volExt->CryptoKey;
+        volExt->CryptoKey = NULL;
+        volExt->HasKey = FALSE;
+        volExt->KdfIterations = 0;
+        RtlSecureZeroMemory(volExt->KeySalt, sizeof(volExt->KeySalt));
+        RtlSecureZeroMemory(volExt->KeyVerifier, sizeof(volExt->KeyVerifier));
+        if (volExt->State == SentryOneStateProtectedUnlocked) {
+            volExt->State = SentryOneStateProtectedLocked;
+        }
+        KeReleaseSpinLock(&volExt->StateLock, oldIrql);
+
+        ReleaseCryptoKey(oldKey);
+
+        IoSkipCurrentIrpStackLocation(Irp);
+        status = IoCallDriver(volExt->LowerDeviceObject, Irp);
         IoReleaseRemoveLock(&volExt->RemoveLock, Irp);
         return status;
     }

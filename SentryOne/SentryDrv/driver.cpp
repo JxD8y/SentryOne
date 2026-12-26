@@ -10,19 +10,13 @@ PDEVICE_OBJECT g_ControlDevice = NULL;
 LIST_ENTRY     g_VolumeList;
 KSPIN_LOCK     g_VolumeListLock;
 LONG           g_NextVolumeId = 0;
-
-KSPIN_LOCK     g_NonceLock;
-ULONGLONG      g_ActiveSessionId = 0;
-UCHAR          g_ActiveNonce[SENTRYONE_NONCE_SIZE];
-BOOLEAN        g_NonceValid = FALSE;
+volatile LONG64 g_NextSessionId = 0;
 
 
 
  VOID DriverUnload(_In_ PDRIVER_OBJECT DriverObject)
 {
     UNREFERENCED_PARAMETER(DriverObject);
-
-    RtlSecureZeroMemory(g_ActiveNonce, sizeof(g_ActiveNonce));
 
     UNICODE_STRING dosName = RTL_CONSTANT_STRING(SENTRYONE_DOS_DEVICE_NAME);
     IoDeleteSymbolicLink(&dosName);
@@ -39,7 +33,6 @@ extern "C" NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_
 
     InitializeListHead(&g_VolumeList);
     KeInitializeSpinLock(&g_VolumeListLock);
-    KeInitializeSpinLock(&g_NonceLock);
 
     NTSTATUS status = CryptoInit();
     if (!NT_SUCCESS(status)) return status;

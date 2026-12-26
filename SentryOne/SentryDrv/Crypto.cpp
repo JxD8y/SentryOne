@@ -32,7 +32,12 @@ static VOID DestroyCryptoKeyWorkRoutine(
 {
     UNREFERENCED_PARAMETER(DeviceObject);
     if (Context != NULL) {
-        DestroyCryptoKeyImmediate((PSENTRYONE_CRYPTO_KEY)Context);
+        PSENTRYONE_CRYPTO_KEY ctx = (PSENTRYONE_CRYPTO_KEY)Context;
+        PVOLUME_FILTER_EXTENSION volExt = ctx->HoldsRemoveLock ? ctx->VolExt : NULL;
+        DestroyCryptoKeyImmediate(ctx);
+        if (volExt != NULL) {
+            IoReleaseRemoveLock(&volExt->RemoveLock, ctx);
+        }
     }
 }
 
@@ -227,6 +232,8 @@ NTSTATUS CreateCryptoKeyContext(
         return status;
     }
 
+    ctx->VolExt = (PVOLUME_FILTER_EXTENSION)DeviceObject->DeviceExtension;
+    ctx->HoldsRemoveLock = FALSE;
     ctx->RefCount = 1;
     *OutCtx = ctx;
     return STATUS_SUCCESS;
@@ -248,6 +255,9 @@ VOID ReleaseCryptoKey(_In_opt_ PSENTRYONE_CRYPTO_KEY Ctx)
             DestroyCryptoKeyImmediate(Ctx);
         }
         else {
+            if (Ctx->VolExt != NULL && NT_SUCCESS(IoAcquireRemoveLock(&Ctx->VolExt->RemoveLock, Ctx))) {
+                Ctx->HoldsRemoveLock = TRUE;
+            }
             IoQueueWorkItem(Ctx->DestroyWorkItem, DestroyCryptoKeyWorkRoutine, DelayedWorkQueue, Ctx);
         }
     }

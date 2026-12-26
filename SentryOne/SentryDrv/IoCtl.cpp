@@ -60,7 +60,10 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
             }
 
             if (NT_SUCCESS(volStatus)) {
+                KIRQL startIrql;
+                KeAcquireSpinLock(&volExt->StateLock, &startIrql);
                 volExt->VolumeStarted = TRUE;
+                KeReleaseSpinLock(&volExt->StateLock, startIrql);
                 ProbeOnDiskHeader(volExt);
             }
 
@@ -72,7 +75,8 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 
         if (volIoctl == IOCTL_DISK_GET_LENGTH_INFO ||
             volIoctl == IOCTL_DISK_GET_PARTITION_INFO_EX ||
-            volIoctl == IOCTL_DISK_GET_PARTITION_INFO) {
+            volIoctl == IOCTL_DISK_GET_PARTITION_INFO ||
+            volIoctl == IOCTL_DISK_GET_DRIVE_GEOMETRY_EX) {
 
             KIRQL oldIrql;
             SENTRYONE_VOLUME_STATE state;
@@ -87,10 +91,9 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
             }
         }
 
-        IoSkipCurrentIrpStackLocation(Irp);
-        NTSTATUS passStatus = IoCallDriver(volExt->LowerDeviceObject, Irp);
-        IoReleaseRemoveLock(&volExt->RemoveLock, Irp);
-        return passStatus;
+        IoCopyCurrentIrpStackLocationToNext(Irp);
+        IoSetCompletionRoutine(Irp, RemoveLockCompletionRoutine, NULL, TRUE, TRUE, TRUE);
+        return IoCallDriver(volExt->LowerDeviceObject, Irp);
     }
 
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
@@ -144,10 +147,11 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 
             NTSTATUS mpStatus = QueryVolumeMountPoint(v, slot->MountPoint, SENTRYONE_MOUNT_POINT_LEN);
             KeAcquireSpinLock(&v->StateLock, &oldIrql);
-            if (NT_SUCCESS(mpStatus)) {
+            if (NT_SUCCESS(mpStatus) || mpStatus == STATUS_BUFFER_OVERFLOW) {
                 RtlStringCchCopyW(v->MountPoint, SENTRYONE_MOUNT_POINT_LEN, slot->MountPoint);
             }
             else {
+                slot->MountPoint[0] = L'\0';
                 v->MountPoint[0] = L'\0';
             }
             KeReleaseSpinLock(&v->StateLock, oldIrql);
@@ -167,26 +171,36 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
             break;
         }
 
+        PCONTROL_HANDLE_CONTEXT handleCtx = (irpSp->FileObject != NULL)
+            ? (PCONTROL_HANDLE_CONTEXT)irpSp->FileObject->FsContext
+            : NULL;
+        if (handleCtx == NULL) {
+            status = STATUS_INVALID_HANDLE;
+            break;
+        }
+
         UCHAR tempNonce[SENTRYONE_NONCE_SIZE];
         status = GenerateRandomBytes(tempNonce, SENTRYONE_NONCE_SIZE);
         if (!NT_SUCCESS(status)) {
             break;
         }
 
+        ULONGLONG sessionId = (ULONGLONG)InterlockedIncrement64(&g_NextSessionId);
+        if (sessionId == 0) {
+            sessionId = (ULONGLONG)InterlockedIncrement64(&g_NextSessionId);
+        }
+
         PSENTRYONE_NONCE_RESPONSE resp = (PSENTRYONE_NONCE_RESPONSE)sysBuf;
         KIRQL oldIrql;
 
-        KeAcquireSpinLock(&g_NonceLock, &oldIrql);
-        g_ActiveSessionId++;
-        if (g_ActiveSessionId == 0) {
-            g_ActiveSessionId = 1;
-        }
-        RtlCopyMemory(g_ActiveNonce, tempNonce, SENTRYONE_NONCE_SIZE);
-        g_NonceValid = TRUE;
+        KeAcquireSpinLock(&handleCtx->Lock, &oldIrql);
+        handleCtx->SessionId = sessionId;
+        RtlCopyMemory(handleCtx->Nonce, tempNonce, SENTRYONE_NONCE_SIZE);
+        handleCtx->NonceValid = TRUE;
 
-        resp->SessionId = g_ActiveSessionId;
-        RtlCopyMemory(resp->Nonce, g_ActiveNonce, SENTRYONE_NONCE_SIZE);
-        KeReleaseSpinLock(&g_NonceLock, oldIrql);
+        resp->SessionId = sessionId;
+        RtlCopyMemory(resp->Nonce, handleCtx->Nonce, SENTRYONE_NONCE_SIZE);
+        KeReleaseSpinLock(&handleCtx->Lock, oldIrql);
 
         RtlSecureZeroMemory(tempNonce, sizeof(tempNonce));
 
@@ -213,7 +227,10 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 
         UCHAR passphrase[SENTRYONE_MAX_PASSPHRASE_LEN];
         ULONG passphraseLen = 0;
-        status = UnmaskAndConsumeSessionPassphrase(req, passphrase, &passphraseLen);
+        PCONTROL_HANDLE_CONTEXT handleCtx = (irpSp->FileObject != NULL)
+            ? (PCONTROL_HANDLE_CONTEXT)irpSp->FileObject->FsContext
+            : NULL;
+        status = UnmaskAndConsumeSessionPassphrase(handleCtx, req, passphrase, &passphraseLen);
         RtlSecureZeroMemory(sysBuf, inLen);
 
         if (NT_SUCCESS(status) && IsSystemDriveVolume(v)) {
@@ -308,7 +325,10 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 
         UCHAR passphrase[SENTRYONE_MAX_PASSPHRASE_LEN];
         ULONG passphraseLen = 0;
-        status = UnmaskAndConsumeSessionPassphrase(req, passphrase, &passphraseLen);
+        PCONTROL_HANDLE_CONTEXT handleCtx = (irpSp->FileObject != NULL)
+            ? (PCONTROL_HANDLE_CONTEXT)irpSp->FileObject->FsContext
+            : NULL;
+        status = UnmaskAndConsumeSessionPassphrase(handleCtx, req, passphrase, &passphraseLen);
         RtlSecureZeroMemory(sysBuf, inLen);
 
         if (NT_SUCCESS(status)) {
@@ -495,20 +515,47 @@ NTSTATUS DispatchPassThrough(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
         return lockStatus;
     }
-    IoSkipCurrentIrpStackLocation(Irp);
-    NTSTATUS status = IoCallDriver(volExt->LowerDeviceObject, Irp);
-    IoReleaseRemoveLock(&volExt->RemoveLock, Irp);
-    return status;
+    IoCopyCurrentIrpStackLocationToNext(Irp);
+    IoSetCompletionRoutine(Irp, RemoveLockCompletionRoutine, NULL, TRUE, TRUE, TRUE);
+    return IoCallDriver(volExt->LowerDeviceObject, Irp);
 }
 
 NTSTATUS DispatchCreateClose(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 {
     PCONTROL_DEVICE_EXTENSION ext = (PCONTROL_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
     if (ext->Type == DevTypeControl) {
-        Irp->IoStatus.Status = STATUS_SUCCESS;
+        PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+        NTSTATUS ctrlStatus = STATUS_SUCCESS;
+
+        if (irpSp->MajorFunction == IRP_MJ_CREATE) {
+            if (irpSp->FileObject != NULL) {
+                PCONTROL_HANDLE_CONTEXT handleCtx = (PCONTROL_HANDLE_CONTEXT)ExAllocatePool2(
+                    POOL_FLAG_NON_PAGED,
+                    sizeof(CONTROL_HANDLE_CONTEXT),
+                    SENTRYONE_POOL_TAG
+                );
+                if (handleCtx == NULL) {
+                    ctrlStatus = STATUS_INSUFFICIENT_RESOURCES;
+                }
+                else {
+                    KeInitializeSpinLock(&handleCtx->Lock);
+                    irpSp->FileObject->FsContext = handleCtx;
+                }
+            }
+        }
+        else if (irpSp->MajorFunction == IRP_MJ_CLOSE) {
+            if (irpSp->FileObject != NULL && irpSp->FileObject->FsContext != NULL) {
+                PCONTROL_HANDLE_CONTEXT handleCtx = (PCONTROL_HANDLE_CONTEXT)irpSp->FileObject->FsContext;
+                irpSp->FileObject->FsContext = NULL;
+                RtlSecureZeroMemory(handleCtx->Nonce, sizeof(handleCtx->Nonce));
+                ExFreePoolWithTag(handleCtx, SENTRYONE_POOL_TAG);
+            }
+        }
+
+        Irp->IoStatus.Status = ctrlStatus;
         Irp->IoStatus.Information = 0;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
-        return STATUS_SUCCESS;
+        return ctrlStatus;
     }
     PVOLUME_FILTER_EXTENSION volExt = (PVOLUME_FILTER_EXTENSION)DeviceObject->DeviceExtension;
     NTSTATUS lockStatus = IoAcquireRemoveLock(&volExt->RemoveLock, Irp);
@@ -518,10 +565,26 @@ NTSTATUS DispatchCreateClose(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
         return lockStatus;
     }
-    IoSkipCurrentIrpStackLocation(Irp);
-    NTSTATUS status = IoCallDriver(volExt->LowerDeviceObject, Irp);
+    IoCopyCurrentIrpStackLocationToNext(Irp);
+    IoSetCompletionRoutine(Irp, RemoveLockCompletionRoutine, NULL, TRUE, TRUE, TRUE);
+    return IoCallDriver(volExt->LowerDeviceObject, Irp);
+}
+
+NTSTATUS RemoveLockCompletionRoutine(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_ PIRP Irp,
+    _In_reads_opt_(_Inexpressible_("varies")) PVOID Context
+)
+{
+    UNREFERENCED_PARAMETER(Context);
+    PVOLUME_FILTER_EXTENSION volExt = (PVOLUME_FILTER_EXTENSION)DeviceObject->DeviceExtension;
+
+    if (Irp->PendingReturned) {
+        IoMarkIrpPending(Irp);
+    }
+
     IoReleaseRemoveLock(&volExt->RemoveLock, Irp);
-    return status;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS VolumeLengthCompletionRoutine(
@@ -560,6 +623,12 @@ NTSTATUS VolumeLengthCompletionRoutine(
                 partInfo->PartitionLength.QuadPart -= SENTRYONE_HEADER_SIZE;
             }
         }
+        else if (ioctl == IOCTL_DISK_GET_DRIVE_GEOMETRY_EX && info >= FIELD_OFFSET(DISK_GEOMETRY_EX, Data)) {
+            PDISK_GEOMETRY_EX geomEx = (PDISK_GEOMETRY_EX)Irp->AssociatedIrp.SystemBuffer;
+            if (geomEx->DiskSize.QuadPart > SENTRYONE_HEADER_SIZE) {
+                geomEx->DiskSize.QuadPart -= SENTRYONE_HEADER_SIZE;
+            }
+        }
     }
 
     IoReleaseRemoveLock(&volExt->RemoveLock, Irp);
@@ -567,6 +636,7 @@ NTSTATUS VolumeLengthCompletionRoutine(
 }
 
 NTSTATUS UnmaskAndConsumeSessionPassphrase(
+    _In_opt_ PCONTROL_HANDLE_CONTEXT HandleCtx,
     _In_ PSENTRYONE_KEY_REQUEST Req,
     _Out_writes_bytes_(SENTRYONE_MAX_PASSPHRASE_LEN) PUCHAR OutPassphrase,
     _Out_ PULONG OutPassphraseLen
@@ -575,6 +645,10 @@ NTSTATUS UnmaskAndConsumeSessionPassphrase(
     RtlZeroMemory(OutPassphrase, SENTRYONE_MAX_PASSPHRASE_LEN);
     *OutPassphraseLen = 0;
 
+    if (HandleCtx == NULL) {
+        return STATUS_INVALID_HANDLE;
+    }
+
     if (Req->PassphraseLength == 0 || Req->PassphraseLength > SENTRYONE_MAX_PASSPHRASE_LEN) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -582,17 +656,17 @@ NTSTATUS UnmaskAndConsumeSessionPassphrase(
     KIRQL oldIrql;
     NTSTATUS status = STATUS_ACCESS_DENIED;
 
-    KeAcquireSpinLock(&g_NonceLock, &oldIrql);
-    if (g_NonceValid && Req->SessionId != 0 && Req->SessionId == g_ActiveSessionId) {
+    KeAcquireSpinLock(&HandleCtx->Lock, &oldIrql);
+    if (HandleCtx->NonceValid && Req->SessionId != 0 && Req->SessionId == HandleCtx->SessionId) {
         for (ULONG i = 0; i < Req->PassphraseLength; i++) {
-            OutPassphrase[i] = Req->MaskedPassphrase[i] ^ g_ActiveNonce[i];
+            OutPassphrase[i] = Req->MaskedPassphrase[i] ^ HandleCtx->Nonce[i];
         }
         *OutPassphraseLen = Req->PassphraseLength;
-        RtlSecureZeroMemory(g_ActiveNonce, sizeof(g_ActiveNonce));
-        g_NonceValid = FALSE;
+        RtlSecureZeroMemory(HandleCtx->Nonce, sizeof(HandleCtx->Nonce));
+        HandleCtx->NonceValid = FALSE;
         status = STATUS_SUCCESS;
     }
-    KeReleaseSpinLock(&g_NonceLock, oldIrql);
+    KeReleaseSpinLock(&HandleCtx->Lock, oldIrql);
 
     return status;
 }

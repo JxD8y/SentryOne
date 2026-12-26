@@ -15,11 +15,7 @@ extern PDEVICE_OBJECT g_ControlDevice;
 extern LIST_ENTRY     g_VolumeList;
 extern KSPIN_LOCK     g_VolumeListLock;
 extern LONG           g_NextVolumeId;
-
-extern KSPIN_LOCK     g_NonceLock;
-extern ULONGLONG      g_ActiveSessionId;
-extern UCHAR          g_ActiveNonce[SENTRYONE_NONCE_SIZE];
-extern BOOLEAN        g_NonceValid;
+extern volatile LONG64 g_NextSessionId;
 
 #define SENTRYONE_POOL_TAG              '1rtS'
 
@@ -46,14 +42,26 @@ typedef struct _SENTRYONE_DISK_HEADER {
 
 C_ASSERT(sizeof(SENTRYONE_DISK_HEADER) == SENTRYONE_HEADER_SIZE);
 
+typedef struct _VOLUME_FILTER_EXTENSION VOLUME_FILTER_EXTENSION, * PVOLUME_FILTER_EXTENSION;
+
 // Ref-counted AES-256-XTS key context safe for concurrent DISPATCH_LEVEL I/O
 typedef struct _SENTRYONE_CRYPTO_KEY {
-    volatile LONG     RefCount;
-    BCRYPT_KEY_HANDLE KeyHandle;
-    PUCHAR            KeyObject;
-    ULONG             KeyObjectSize;
-    PIO_WORKITEM      DestroyWorkItem;
+    volatile LONG            RefCount;
+    BCRYPT_KEY_HANDLE        KeyHandle;
+    PUCHAR                   KeyObject;
+    ULONG                    KeyObjectSize;
+    PIO_WORKITEM             DestroyWorkItem;
+    PVOLUME_FILTER_EXTENSION VolExt;
+    BOOLEAN                  HoldsRemoveLock;
 } SENTRYONE_CRYPTO_KEY, * PSENTRYONE_CRYPTO_KEY;
+
+// Per-handle session nonce context attached to FileObject->FsContext on the Control DO
+typedef struct _CONTROL_HANDLE_CONTEXT {
+    KSPIN_LOCK Lock;
+    ULONGLONG  SessionId;
+    UCHAR      Nonce[SENTRYONE_NONCE_SIZE];
+    BOOLEAN    NonceValid;
+} CONTROL_HANDLE_CONTEXT, * PCONTROL_HANDLE_CONTEXT;
 
 // Distinguish our Control Device Object (CDO) from attached Volume Filter DOs
 typedef enum _DEVOBJ_TYPE {
@@ -67,7 +75,7 @@ typedef struct _CONTROL_DEVICE_EXTENSION {
 } CONTROL_DEVICE_EXTENSION, * PCONTROL_DEVICE_EXTENSION;
 
 // Device Extension for each attached Volume Filter Device Object
-typedef struct _VOLUME_FILTER_EXTENSION {
+struct _VOLUME_FILTER_EXTENSION {
     DEVOBJ_TYPE            Type;
     LIST_ENTRY             ListEntry;         // Linked into global g_VolumeList
     BOOLEAN                InVolumeList;      // Tracks list membership for safe removal
@@ -92,7 +100,7 @@ typedef struct _VOLUME_FILTER_EXTENSION {
     UCHAR                  KeySalt[SENTRYONE_SALT_SIZE];
     UCHAR                  KeyVerifier[SENTRYONE_KEY_VERIFIER_SIZE];
     BOOLEAN                HeaderProbed;
-} VOLUME_FILTER_EXTENSION, * PVOLUME_FILTER_EXTENSION;
+};
 
 // Context passed to our IRP_MJ_READ completion routine
 typedef struct _READ_IO_CONTEXT {
