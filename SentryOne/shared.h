@@ -19,6 +19,7 @@
 
 // Key and volume table limits
 #define SENTRYONE_XTS_KEY_SIZE         64  // Two 32-byte keys for AES-256-XTS
+#define SENTRYONE_RECOVERY_KEY_SIZE    32  // 256-bit raw recovery key
 #define SENTRYONE_MAX_PASSPHRASE_LEN   256 // Max passphrase string length in bytes (excluding NUL)
 #define SENTRYONE_NONCE_SIZE           SENTRYONE_MAX_PASSPHRASE_LEN
 #define SENTRYONE_MAX_VOLUMES          32
@@ -71,6 +72,14 @@
 #define IOCTL_SENTRYONE_END_TRANSFORM \
     CTL_CODE(FILE_DEVICE_SENTRYONE, 0x809, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
+// Unlock a protected & locked v4 volume using its 256-bit recovery key
+#define IOCTL_SENTRYONE_UNLOCK_WITH_RECOVERY \
+    CTL_CODE(FILE_DEVICE_SENTRYONE, 0x80A, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+
+// Reset the passphrase (re-wrap Slot 0) on an already-unlocked v4 volume
+#define IOCTL_SENTRYONE_RESET_PASSPHRASE \
+    CTL_CODE(FILE_DEVICE_SENTRYONE, 0x80B, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+
 // Maximum range length accepted per IOCTL_SENTRYONE_TRANSFORM_RANGE call (16 MB)
 #define SENTRYONE_MAX_TRANSFORM_RANGE  (16UL * 1024UL * 1024UL)
 
@@ -94,6 +103,8 @@ typedef struct _SENTRYONE_VOLUME_INFO {
     WCHAR                  MountPoint[SENTRYONE_MOUNT_POINT_LEN]; // e.g., C: or C:\Mount\Vol (empty if none)
     SENTRYONE_VOLUME_STATE State;                                 // Current state
     BOOLEAN                HasKeyLoaded;                          // TRUE only when unlocked
+    BOOLEAN                HasRecoveryKey;                        // TRUE when a recovery key slot is present (v4)
+    BOOLEAN                SupportsPassphraseReset;               // TRUE for v4 volumes (VMK key slots)
 } SENTRYONE_VOLUME_INFO, * PSENTRYONE_VOLUME_INFO;
 
 typedef struct _SENTRYONE_QUERY_RESPONSE {
@@ -103,11 +114,12 @@ typedef struct _SENTRYONE_QUERY_RESPONSE {
 
 // Returned by IOCTL_SENTRYONE_GET_SESSION_NONCE
 typedef struct _SENTRYONE_NONCE_RESPONSE {
-    ULONGLONG SessionId;                   // Identifies this one-time nonce in kernel
-    UCHAR     Nonce[SENTRYONE_NONCE_SIZE]; // One-time pad bytes to XOR-mask the passphrase in transit
+    ULONGLONG SessionId;                                  // Identifies this one-time nonce in kernel
+    UCHAR     Nonce[SENTRYONE_NONCE_SIZE];                // One-time pad bytes to XOR-mask the passphrase in transit
+    UCHAR     RecoveryNonce[SENTRYONE_RECOVERY_KEY_SIZE]; // Separate one-time pad bytes for recovery key masking
 } SENTRYONE_NONCE_RESPONSE, * PSENTRYONE_NONCE_RESPONSE;
 
-// Sent for PROTECT and UNLOCK operations (passphrase is derived in kernel via PBKDF2-HMAC-SHA256)
+// Sent for PROTECT, UNLOCK, and RESET_PASSPHRASE operations (passphrase is derived in kernel via PBKDF2-HMAC-SHA256)
 typedef struct _SENTRYONE_KEY_REQUEST {
     ULONG     VolumeId;                                       // Target volume ID from QueryVolumes
     ULONGLONG SessionId;                                      // Nonce session ID from GET_SESSION_NONCE
@@ -115,19 +127,28 @@ typedef struct _SENTRYONE_KEY_REQUEST {
     UCHAR     MaskedPassphrase[SENTRYONE_MAX_PASSPHRASE_LEN]; // Passphrase bytes XOR SessionNonce
 } SENTRYONE_KEY_REQUEST, * PSENTRYONE_KEY_REQUEST;
 
+// Sent for IOCTL_SENTRYONE_UNLOCK_WITH_RECOVERY
+typedef struct _SENTRYONE_RECOVERY_UNLOCK_REQUEST {
+    ULONG     VolumeId;                                        // Target volume ID from QueryVolumes
+    ULONGLONG SessionId;                                       // Nonce session ID from GET_SESSION_NONCE
+    UCHAR     MaskedRecoveryKey[SENTRYONE_RECOVERY_KEY_SIZE];  // Raw 32-byte key XOR RecoveryNonce
+} SENTRYONE_RECOVERY_UNLOCK_REQUEST, * PSENTRYONE_RECOVERY_UNLOCK_REQUEST;
+
 // Sent for LOCK and UNPROTECT operations (no key material needed)
 typedef struct _SENTRYONE_VOLUME_OP_REQUEST {
     ULONG VolumeId;
 } SENTRYONE_VOLUME_OP_REQUEST, * PSENTRYONE_VOLUME_OP_REQUEST;
 
-// Sent for IOCTL_SENTRYONE_BEGIN_TRANSFORM (passphrase fields only used when IsProtect is TRUE)
+// Sent for IOCTL_SENTRYONE_BEGIN_TRANSFORM (passphrase/recovery fields only used when IsProtect is TRUE)
 typedef struct _SENTRYONE_TRANSFORM_BEGIN_REQUEST {
     ULONG     VolumeId;
     BOOLEAN   IsProtect;
-    UCHAR     Reserved[3];
+    BOOLEAN   HasRecoveryKey;
+    UCHAR     Reserved[2];
     ULONGLONG SessionId;
     ULONG     PassphraseLength;
     UCHAR     MaskedPassphrase[SENTRYONE_MAX_PASSPHRASE_LEN];
+    UCHAR     MaskedRecoveryKey[SENTRYONE_RECOVERY_KEY_SIZE];
 } SENTRYONE_TRANSFORM_BEGIN_REQUEST, * PSENTRYONE_TRANSFORM_BEGIN_REQUEST;
 
 // Returned by IOCTL_SENTRYONE_BEGIN_TRANSFORM

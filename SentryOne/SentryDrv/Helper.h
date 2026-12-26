@@ -26,6 +26,8 @@
 
  ULONGLONG ComputeHeaderChecksum(_In_ const SENTRYONE_DISK_HEADER* Hdr);
 
+ ULONGLONG ComputeSlotsChecksum(_In_ const SENTRYONE_DISK_HEADER* Hdr);
+
  VOID ComputeTailLayout(
     _In_ ULONGLONG PhysicalLength,
     _Out_ PULONGLONG OutUsableLength,

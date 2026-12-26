@@ -19,6 +19,33 @@ NTSTATUS DeriveVolumeKeyAndVerifier(
     _Out_writes_bytes_(SENTRYONE_KEY_VERIFIER_SIZE) PUCHAR OutVerifier
 );
 
+NTSTATUS WrapVmkWithPassphrase(
+    _In_reads_bytes_(PassphraseLen) const UCHAR* Passphrase,
+    _In_ ULONG PassphraseLen,
+    _In_ ULONG Iterations,
+    _In_reads_bytes_(SENTRYONE_XTS_KEY_SIZE) const UCHAR* Vmk,
+    _Out_ PSENTRYONE_KEY_SLOT OutSlot
+);
+
+NTSTATUS UnwrapVmkWithPassphrase(
+    _In_reads_bytes_(PassphraseLen) const UCHAR* Passphrase,
+    _In_ ULONG PassphraseLen,
+    _In_ const SENTRYONE_KEY_SLOT* Slot,
+    _Out_writes_bytes_(SENTRYONE_XTS_KEY_SIZE) PUCHAR OutVmk
+);
+
+NTSTATUS WrapVmkWithRecoveryKey(
+    _In_reads_bytes_(SENTRYONE_RECOVERY_KEY_SIZE) const UCHAR* RecoveryKey,
+    _In_reads_bytes_(SENTRYONE_XTS_KEY_SIZE) const UCHAR* Vmk,
+    _Out_ PSENTRYONE_KEY_SLOT OutSlot
+);
+
+NTSTATUS UnwrapVmkWithRecoveryKey(
+    _In_reads_bytes_(SENTRYONE_RECOVERY_KEY_SIZE) const UCHAR* RecoveryKey,
+    _In_ const SENTRYONE_KEY_SLOT* Slot,
+    _Out_writes_bytes_(SENTRYONE_XTS_KEY_SIZE) PUCHAR OutVmk
+);
+
 BOOLEAN ConstantTimeEqual(
     _In_reads_bytes_(Len) const UCHAR* A,
     _In_reads_bytes_(Len) const UCHAR* B,

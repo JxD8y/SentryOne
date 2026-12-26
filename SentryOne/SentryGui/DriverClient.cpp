@@ -363,6 +363,89 @@ namespace SentryClient
         return SendPassphraseIoctl(IOCTL_SENTRYONE_UNLOCK_VOLUME, volumeId, passphraseUtf8, passphraseLen, outError);
     }
 
+    bool UnlockVolumeWithRecovery(ULONG volumeId, const UCHAR recoveryKey[SENTRYONE_RECOVERY_KEY_SIZE], DWORD* outError)
+    {
+        if (outError) *outError = ERROR_SUCCESS;
+
+        if (!recoveryKey)
+        {
+            if (outError) *outError = ERROR_INVALID_PARAMETER;
+            return false;
+        }
+
+        HANDLE hDev = OpenControlDevice(GENERIC_READ | GENERIC_WRITE);
+        if (hDev == INVALID_HANDLE_VALUE)
+        {
+            if (outError) *outError = GetLastError();
+            return false;
+        }
+
+        SENTRYONE_NONCE_RESPONSE nonceResp = {};
+        SENTRYONE_RECOVERY_UNLOCK_REQUEST req = {};
+        DWORD bytesReturned = 0;
+        BOOL ok = FALSE;
+        DWORD err = ERROR_SUCCESS;
+
+        bool lockedNonce = VirtualLock(&nonceResp, sizeof(nonceResp)) != FALSE;
+        bool lockedReq = VirtualLock(&req, sizeof(req)) != FALSE;
+
+        ok = DeviceIoControl(
+            hDev,
+            IOCTL_SENTRYONE_GET_SESSION_NONCE,
+            nullptr, 0,
+            &nonceResp, sizeof(nonceResp),
+            &bytesReturned,
+            nullptr
+        );
+        if (!ok)
+        {
+            err = GetLastError();
+            goto Cleanup;
+        }
+        if (bytesReturned < sizeof(nonceResp) || nonceResp.SessionId == 0)
+        {
+            ok = FALSE;
+            err = ERROR_INVALID_DATA;
+            goto Cleanup;
+        }
+
+        req.VolumeId = volumeId;
+        req.SessionId = nonceResp.SessionId;
+        for (size_t i = 0; i < SENTRYONE_RECOVERY_KEY_SIZE; i++)
+        {
+            req.MaskedRecoveryKey[i] = recoveryKey[i] ^ nonceResp.RecoveryNonce[i];
+        }
+        SecureZeroMemory(&nonceResp, sizeof(nonceResp));
+
+        ok = DeviceIoControl(
+            hDev,
+            IOCTL_SENTRYONE_UNLOCK_WITH_RECOVERY,
+            &req, sizeof(req),
+            nullptr, 0,
+            &bytesReturned,
+            nullptr
+        );
+        if (!ok)
+        {
+            err = GetLastError();
+        }
+
+    Cleanup:
+        SecureZeroMemory(&nonceResp, sizeof(nonceResp));
+        SecureZeroMemory(&req, sizeof(req));
+        if (lockedNonce) VirtualUnlock(&nonceResp, sizeof(nonceResp));
+        if (lockedReq) VirtualUnlock(&req, sizeof(req));
+        CloseHandle(hDev);
+
+        if (outError) *outError = err;
+        return ok != FALSE;
+    }
+
+    bool ResetVolumePassphrase(ULONG volumeId, const char* newPassphraseUtf8, size_t newPassphraseLen, DWORD* outError)
+    {
+        return SendPassphraseIoctl(IOCTL_SENTRYONE_RESET_PASSPHRASE, volumeId, newPassphraseUtf8, newPassphraseLen, outError);
+    }
+
     static bool SendSimpleOp(DWORD ioctlCode, ULONG volumeId, DWORD* outError)
     {
         if (outError) *outError = ERROR_SUCCESS;
@@ -407,6 +490,7 @@ namespace SentryClient
         bool isProtect,
         const char* passphraseUtf8,
         size_t passphraseLen,
+        const UCHAR* recoveryKey,
         SENTRYONE_TRANSFORM_BEGIN_RESPONSE& outInfo,
         DWORD* outError)
     {
@@ -464,6 +548,14 @@ namespace SentryClient
             for (size_t i = 0; i < passphraseLen; i++)
             {
                 req.MaskedPassphrase[i] = (UCHAR)passphraseUtf8[i] ^ nonceResp.Nonce[i];
+            }
+            if (recoveryKey != nullptr)
+            {
+                req.HasRecoveryKey = TRUE;
+                for (size_t i = 0; i < SENTRYONE_RECOVERY_KEY_SIZE; i++)
+                {
+                    req.MaskedRecoveryKey[i] = recoveryKey[i] ^ nonceResp.RecoveryNonce[i];
+                }
             }
             SecureZeroMemory(&nonceResp, sizeof(nonceResp));
         }

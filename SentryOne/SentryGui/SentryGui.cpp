@@ -3,7 +3,10 @@
 #include <shellapi.h>
 #include <setupapi.h>
 #include <dwmapi.h>
+#include <bcrypt.h>
+#include <commdlg.h>
 #include <tchar.h>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -25,6 +28,8 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "comdlg32.lib")
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
@@ -64,7 +69,8 @@ enum class AppMode
     Unlock,
     Protect,
     Lock,
-    Unprotect
+    Unprotect,
+    ChangePassword
 };
 
 enum class DriverInstallStatus
@@ -109,6 +115,18 @@ struct AppState
 
     char Password[SENTRYONE_MAX_PASSPHRASE_LEN + 1] = {};
     char ConfirmPassword[SENTRYONE_MAX_PASSPHRASE_LEN + 1] = {};
+
+    // Recovery Key state (Protect + Unlock/Reset flows)
+    bool  EnableRecoveryKey = true;
+    bool  HasGeneratedRecoveryKey = false;
+    bool  RecoveryKeySaved = false;
+    bool  RecoveryKeyCopied = false;
+    UCHAR RecoveryKeyRaw[SENTRYONE_RECOVERY_KEY_SIZE] = {};
+    char  RecoveryKeyFormatted[128] = {};
+    bool  UseRecoveryUnlock = false;
+    char  RecoveryKeyInput[256] = {};
+    bool  PromptPassphraseReset = false;
+    SENTRYONE_VOLUME_INFO RecoveredVolume = {};
 
     std::string StatusMessage;
     bool        StatusIsError = false;
@@ -160,6 +178,250 @@ static void ScrubPasswords()
 {
     SecureZeroMemory(g_App.Password, sizeof(g_App.Password));
     SecureZeroMemory(g_App.ConfirmPassword, sizeof(g_App.ConfirmPassword));
+}
+
+static void ScrubRecoveryKey()
+{
+    SecureZeroMemory(g_App.RecoveryKeyRaw, sizeof(g_App.RecoveryKeyRaw));
+    SecureZeroMemory(g_App.RecoveryKeyFormatted, sizeof(g_App.RecoveryKeyFormatted));
+    SecureZeroMemory(g_App.RecoveryKeyInput, sizeof(g_App.RecoveryKeyInput));
+    g_App.HasGeneratedRecoveryKey = false;
+    g_App.RecoveryKeySaved = false;
+    g_App.RecoveryKeyCopied = false;
+}
+
+static void FormatRecoveryKey(const UCHAR raw[SENTRYONE_RECOVERY_KEY_SIZE], char outBuf[128])
+{
+    static const char kHex[] = "0123456789ABCDEF";
+    size_t pos = 0;
+    for (size_t i = 0; i < SENTRYONE_RECOVERY_KEY_SIZE; i++)
+    {
+        if (i > 0)
+        {
+            if ((i % 8) == 0)
+                outBuf[pos++] = '\n';
+            else if ((i % 2) == 0)
+                outBuf[pos++] = '-';
+        }
+        outBuf[pos++] = kHex[(raw[i] >> 4) & 0x0F];
+        outBuf[pos++] = kHex[raw[i] & 0x0F];
+    }
+    outBuf[pos] = '\0';
+}
+
+static bool GenerateRecoveryKey()
+{
+    UCHAR buf[SENTRYONE_RECOVERY_KEY_SIZE] = {};
+    NTSTATUS status = BCryptGenRandom(
+        nullptr,
+        buf,
+        SENTRYONE_RECOVERY_KEY_SIZE,
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG
+    );
+    if (status != 0)
+    {
+        SecureZeroMemory(buf, sizeof(buf));
+        return false;
+    }
+
+    memcpy(g_App.RecoveryKeyRaw, buf, SENTRYONE_RECOVERY_KEY_SIZE);
+    SecureZeroMemory(buf, sizeof(buf));
+    FormatRecoveryKey(g_App.RecoveryKeyRaw, g_App.RecoveryKeyFormatted);
+    g_App.HasGeneratedRecoveryKey = true;
+    g_App.RecoveryKeySaved = false;
+    g_App.RecoveryKeyCopied = false;
+    return true;
+}
+
+static bool ParseRecoveryKeyHex(const char* input, UCHAR outRaw[SENTRYONE_RECOVERY_KEY_SIZE])
+{
+    ZeroMemory(outRaw, SENTRYONE_RECOVERY_KEY_SIZE);
+    if (!input)
+        return false;
+
+    auto hexVal = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        return -1;
+    };
+
+    size_t nibbleCount = 0;
+    int highNibble = -1;
+    for (const char* p = input; *p != '\0'; p++)
+    {
+        char c = *p;
+        if (c == '-' || c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '_')
+            continue;
+        int v = hexVal(c);
+        if (v < 0)
+        {
+            SecureZeroMemory(outRaw, SENTRYONE_RECOVERY_KEY_SIZE);
+            return false;
+        }
+        if (nibbleCount >= SENTRYONE_RECOVERY_KEY_SIZE * 2)
+        {
+            SecureZeroMemory(outRaw, SENTRYONE_RECOVERY_KEY_SIZE);
+            return false;
+        }
+        if ((nibbleCount & 1) == 0)
+        {
+            highNibble = v;
+        }
+        else
+        {
+            outRaw[nibbleCount >> 1] = (UCHAR)((highNibble << 4) | v);
+        }
+        nibbleCount++;
+    }
+
+    if (nibbleCount != SENTRYONE_RECOVERY_KEY_SIZE * 2)
+    {
+        SecureZeroMemory(outRaw, SENTRYONE_RECOVERY_KEY_SIZE);
+        return false;
+    }
+    return true;
+}
+
+static bool CopyTextToClipboard(HWND hwnd, const char* text)
+{
+    if (!text || !text[0])
+        return false;
+    size_t len = std::strlen(text) + 1;
+    if (!OpenClipboard(hwnd))
+        return false;
+    EmptyClipboard();
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, len);
+    if (!hMem)
+    {
+        CloseClipboard();
+        return false;
+    }
+    void* dst = GlobalLock(hMem);
+    if (dst)
+    {
+        memcpy(dst, text, len);
+        GlobalUnlock(hMem);
+        SetClipboardData(CF_TEXT, hMem);
+        CloseClipboard();
+        return true;
+    }
+    GlobalFree(hMem);
+    CloseClipboard();
+    return false;
+}
+
+static bool IsPathOnTargetVolume(LPCWSTR filePath, const SENTRYONE_VOLUME_INFO& vol)
+{
+    if (!filePath || !filePath[0])
+        return false;
+
+    WCHAR fileRoot[MAX_PATH + 1] = {};
+    if (!GetVolumePathNameW(filePath, fileRoot, MAX_PATH))
+        return false;
+
+    WCHAR fileColon[3] = {};
+    WCHAR targetColon[3] = {};
+    if (SentryClient::NormalizeDriveColon(fileRoot, fileColon) &&
+        SentryClient::NormalizeDriveColon(vol.MountPoint, targetColon))
+    {
+        return fileColon[0] == targetColon[0];
+    }
+
+    std::wstring mp = vol.MountPoint;
+    if (!mp.empty() && mp.back() != L'\\' && mp.back() != L'/')
+        mp += L'\\';
+    return !mp.empty() && _wcsicmp(fileRoot, mp.c_str()) == 0;
+}
+
+static bool SaveRecoveryKeyToFile(HWND hwndParent, const SENTRYONE_VOLUME_INFO& vol, const char* formattedKey, std::string& outError)
+{
+    outError.clear();
+    WCHAR defaultName[MAX_PATH] = L"SentryOne-Recovery-Key.txt";
+    WCHAR colon[3] = {};
+    if (SentryClient::NormalizeDriveColon(vol.MountPoint, colon))
+    {
+        swprintf_s(defaultName, L"SentryOne-Recovery-Key-%c.txt", colon[0]);
+    }
+
+    WCHAR filePath[MAX_PATH] = {};
+    wcscpy_s(filePath, defaultName);
+
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwndParent;
+    ofn.lpstrFilter = L"Text Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = filePath;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrDefExt = L"txt";
+    ofn.lpstrTitle = L"Save SentryOne Recovery Key";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+    if (!GetSaveFileNameW(&ofn))
+        return false;
+
+    if (IsPathOnTargetVolume(filePath, vol))
+    {
+        outError = "Cannot save the recovery key onto the drive you are encrypting. Choose a different location (e.g., another drive or USB).";
+        return false;
+    }
+
+    SYSTEMTIME st = {};
+    GetLocalTime(&st);
+    char headerBuf[512] = {};
+    std::string driveName = WideToUtf8(vol.MountPoint[0] ? vol.MountPoint : vol.DeviceName);
+    sprintf_s(headerBuf,
+        "SentryOne Recovery Key\r\n"
+        "======================\r\n"
+        "Drive:   %s\r\n"
+        "Created: %04u-%02u-%02u %02u:%02u:%02u\r\n"
+        "\r\n"
+        "Keep this file in a safe place (NOT on the protected drive).\r\n"
+        "If you forget your passphrase, enter this key to unlock the drive:\r\n"
+        "\r\n",
+        driveName.c_str(),
+        st.wYear, st.wMonth, st.wDay,
+        st.wHour, st.wMinute, st.wSecond
+    );
+
+    // Convert LF to CRLF for Notepad compatibility
+    std::string content = headerBuf;
+    for (const char* p = formattedKey; *p != '\0'; p++)
+    {
+        if (*p == '\n')
+            content += "\r\n";
+        else
+            content += *p;
+    }
+    content += "\r\n";
+
+    HANDLE hFile = CreateFileW(
+        filePath,
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+    if (hFile == INVALID_HANDLE_VALUE)
+    {
+        outError = "Failed to save recovery key file: " + SentryClient::FormatWin32Error(GetLastError());
+        return false;
+    }
+
+    DWORD written = 0;
+    BOOL ok = WriteFile(hFile, content.data(), (DWORD)content.size(), &written, nullptr);
+    DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(hFile);
+    SecureZeroMemory(content.data(), content.size());
+
+    if (!ok || written != (DWORD)content.size())
+    {
+        outError = "Failed to write recovery key file: " + SentryClient::FormatWin32Error(err);
+        return false;
+    }
+    return true;
 }
 
 // Publishes volume states to HKLM so unelevated Explorer (SentryShell.dll)
@@ -987,7 +1249,12 @@ static bool ExecuteLockVolume(const SENTRYONE_VOLUME_INFO& vol)
     return true;
 }
 
-static void StartProtectMigration(const SENTRYONE_VOLUME_INFO& vol, std::string passphrase, bool encryptAllNonZero)
+static void StartProtectMigration(
+    const SENTRYONE_VOLUME_INFO& vol,
+    std::string passphrase,
+    bool encryptAllNonZero,
+    bool useRecoveryKey,
+    std::array<UCHAR, SENTRYONE_RECOVERY_KEY_SIZE> recoveryKey)
 {
     if (g_App.MigrationRunning.load())
         return;
@@ -1003,12 +1270,22 @@ static void StartProtectMigration(const SENTRYONE_VOLUME_INFO& vol, std::string 
     AddLog(encryptAllNonZero
         ? "[AUTH] Starting AES-256-XTS protection (all non-zero sectors)..."
         : "[AUTH] Starting AES-256-XTS protection (used space only)...");
+    if (useRecoveryKey)
+        AddLog("[AUTH] Recovery key slot enabled (VMK v4 header).");
 
     HWND hwnd = g_MainHwnd;
-    g_App.MigrationThread = std::thread([hwnd, vol, encryptAllNonZero, pw = std::move(passphrase)]() mutable {
-        auto res = SentryProgress::ProtectVolumeWithProgress(hwnd, vol, pw.data(), pw.size(), encryptAllNonZero);
+    g_App.MigrationThread = std::thread([hwnd, vol, encryptAllNonZero, useRecoveryKey, recoveryKey, pw = std::move(passphrase)]() mutable {
+        auto res = SentryProgress::ProtectVolumeWithProgress(
+            hwnd,
+            vol,
+            pw.data(),
+            pw.size(),
+            encryptAllNonZero,
+            useRecoveryKey ? recoveryKey.data() : nullptr
+        );
         if (!pw.empty())
             SecureZeroMemory(pw.data(), pw.size());
+        SecureZeroMemory(recoveryKey.data(), recoveryKey.size());
 
         {
             std::lock_guard<std::mutex> lock(g_App.MigrationMutex);
@@ -1072,6 +1349,7 @@ static void PollMigrationCompletion()
     if (res.Success && !res.BackupPreserved &&
         (g_App.Mode == AppMode::Protect || g_App.Mode == AppMode::Unprotect))
     {
+        ScrubRecoveryKey();
         g_App.Mode = AppMode::Manager;
     }
 }
@@ -1431,14 +1709,29 @@ static void RenderStatusLine(float width)
 static void SwitchToVolumeMode(AppMode mode, const SENTRYONE_VOLUME_INFO& vol)
 {
     ScrubPasswords();
+    ScrubRecoveryKey();
     g_App.Mode = mode;
     g_App.TargetVolume = vol;
     g_App.TargetArg = vol.MountPoint[0] ? vol.MountPoint : vol.DeviceName;
     g_App.HasTargetVolume = true;
     g_App.UnprotectConfirmed = false;
+    g_App.UseRecoveryUnlock = false;
+    g_App.PromptPassphraseReset = false;
+    ZeroMemory(&g_App.RecoveredVolume, sizeof(g_App.RecoveredVolume));
+    g_App.ShowPassword = false;
     g_App.StatusMessage.clear();
     g_App.StatusIsError = false;
     g_App.StatusIsSuccess = false;
+    if (mode == AppMode::Protect)
+    {
+        g_App.EnableRecoveryKey = true;
+        if (!GenerateRecoveryKey())
+        {
+            g_App.StatusMessage = "Failed to generate a random recovery key via CNG.";
+            g_App.StatusIsError = true;
+            g_App.EnableRecoveryKey = false;
+        }
+    }
     RefreshTargetMetadata();
 }
 
@@ -1480,7 +1773,9 @@ static bool RenderVolumeRow(const SENTRYONE_VOLUME_INFO& vol, const AppState::Vo
         float innerW = ImGui::GetContentRegionAvail().x;
         float innerH = ImGui::GetContentRegionAvail().y;
 
-        const float rightAreaW = (vol.State == SentryOneStateProtectedUnlocked) ? 188.0f : 108.0f;
+        const float rightAreaW = (vol.State == SentryOneStateProtectedUnlocked)
+            ? (vol.SupportsPassphraseReset ? 270.0f : 188.0f)
+            : 108.0f;
 
         // Volume icon tile (Windows Shell icon with subtle state badge dot)
         const float tileSize = 44.0f;
@@ -1578,20 +1873,43 @@ static bool RenderVolumeRow(const SENTRYONE_VOLUME_INFO& vol, const AppState::Vo
         }
         else
         {
-            const float lockW = 72.0f;
-            const float unprotW = 96.0f;
             const float gap = 8.0f;
-            ImGui::SetCursorPos(ImVec2(14.0f + innerW - (lockW + gap + unprotW), 10.0f + btnY));
-            ImGui::BeginDisabled(isSysDrive);
-            if (StyledButton("Lock", ButtonVariant::Secondary, ImVec2(lockW, btnH)))
+            if (vol.SupportsPassphraseReset)
             {
-                ExecuteLockVolume(vol);
-                listMutated = true;
+                const float passW = 86.0f;
+                const float lockW = 64.0f;
+                const float unprotW = 92.0f;
+                ImGui::SetCursorPos(ImVec2(14.0f + innerW - (passW + gap + lockW + gap + unprotW), 10.0f + btnY));
+                if (StyledButton("Password", ButtonVariant::Ghost, ImVec2(passW, btnH)))
+                    SwitchToVolumeMode(AppMode::ChangePassword, vol);
+                ImGui::SameLine(0.0f, gap);
+                ImGui::BeginDisabled(isSysDrive);
+                if (StyledButton("Lock", ButtonVariant::Secondary, ImVec2(lockW, btnH)))
+                {
+                    ExecuteLockVolume(vol);
+                    listMutated = true;
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine(0.0f, gap);
+                if (StyledButton("Unprotect", ButtonVariant::DangerOutline, ImVec2(unprotW, btnH)))
+                    SwitchToVolumeMode(AppMode::Unprotect, vol);
             }
-            ImGui::EndDisabled();
-            ImGui::SameLine(0.0f, gap);
-            if (StyledButton("Unprotect", ButtonVariant::DangerOutline, ImVec2(unprotW, btnH)))
-                SwitchToVolumeMode(AppMode::Unprotect, vol);
+            else
+            {
+                const float lockW = 72.0f;
+                const float unprotW = 96.0f;
+                ImGui::SetCursorPos(ImVec2(14.0f + innerW - (lockW + gap + unprotW), 10.0f + btnY));
+                ImGui::BeginDisabled(isSysDrive);
+                if (StyledButton("Lock", ButtonVariant::Secondary, ImVec2(lockW, btnH)))
+                {
+                    ExecuteLockVolume(vol);
+                    listMutated = true;
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine(0.0f, gap);
+                if (StyledButton("Unprotect", ButtonVariant::DangerOutline, ImVec2(unprotW, btnH)))
+                    SwitchToVolumeMode(AppMode::Unprotect, vol);
+            }
         }
     }
     ImGui::EndChild();
@@ -1920,6 +2238,7 @@ static void RenderActionCard(float cardWidth, float cardHeight)
         if (StyledButton("Volumes", ButtonVariant::Ghost, ImVec2(volsW, 30.0f)))
         {
             ScrubPasswords();
+            ScrubRecoveryKey();
             g_App.Mode = AppMode::Manager;
             g_App.StatusMessage.clear();
             RefreshVolumes();
@@ -2088,7 +2407,113 @@ static void RenderActionCard(float cardWidth, float cardHeight)
                         g_App.EncryptAllNonZero = false;
                     if (g_FontSmall) ImGui::PopFont();
 
+                    ImGui::Dummy(ImVec2(0.0f, 6.0f));
+                    ImGui::Separator();
                     ImGui::Dummy(ImVec2(0.0f, 4.0f));
+
+                    if (g_FontSmall) ImGui::PushFont(g_FontSmall);
+                    ImGui::TextColored(Theme::TextPrimary, "Password Recovery Method");
+                    if (ImGui::RadioButton("Recovery Key (recommended - recover if you forget your password)", g_App.EnableRecoveryKey))
+                    {
+                        g_App.EnableRecoveryKey = true;
+                        if (!g_App.HasGeneratedRecoveryKey)
+                        {
+                            if (!GenerateRecoveryKey())
+                            {
+                                g_App.StatusMessage = "Failed to generate a random recovery key via CNG.";
+                                g_App.StatusIsError = true;
+                                g_App.EnableRecoveryKey = false;
+                            }
+                        }
+                    }
+                    if (ImGui::RadioButton("None (no recovery - lost password means permanent data loss)", !g_App.EnableRecoveryKey))
+                    {
+                        g_App.EnableRecoveryKey = false;
+                    }
+                    if (g_FontSmall) ImGui::PopFont();
+
+                    if (g_App.EnableRecoveryKey)
+                    {
+                        ImGui::Dummy(ImVec2(0.0f, 2.0f));
+                        ImGui::PushStyleColor(ImGuiCol_ChildBg, Theme::BgLog);
+                        ImGui::PushStyleColor(ImGuiCol_Border, Theme::BorderInput);
+                        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.0f);
+                        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 10.0f));
+
+                        if (ImGui::BeginChild("##RecoveryKeyBox", ImVec2(contentW, 134.0f), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
+                        {
+                            float boxW = ImGui::GetContentRegionAvail().x;
+                            if (g_FontMono) ImGui::PushFont(g_FontMono);
+                            ImGui::TextColored(Theme::AccentHover, "%s", g_App.RecoveryKeyFormatted);
+                            if (g_FontMono) ImGui::PopFont();
+
+                            ImGui::Dummy(ImVec2(0.0f, 6.0f));
+                            const float gap = 8.0f;
+                            const float btnW = (boxW - gap * 2.0f) / 3.0f;
+                            if (StyledButton(g_App.RecoveryKeyCopied ? "Copied!" : "Copy Key", ButtonVariant::Secondary, ImVec2(btnW, 28.0f)))
+                            {
+                                if (CopyTextToClipboard(g_MainHwnd, g_App.RecoveryKeyFormatted))
+                                {
+                                    g_App.RecoveryKeyCopied = true;
+                                    g_App.StatusMessage = "Recovery key copied to clipboard. Store it somewhere safe (not on this drive).";
+                                    g_App.StatusIsError = false;
+                                    g_App.StatusIsSuccess = true;
+                                }
+                            }
+                            ImGui::SameLine(0.0f, gap);
+                            if (StyledButton("Save to File...", ButtonVariant::Secondary, ImVec2(btnW, 28.0f)))
+                            {
+                                std::string saveErr;
+                                if (SaveRecoveryKeyToFile(g_MainHwnd, g_App.TargetVolume, g_App.RecoveryKeyFormatted, saveErr))
+                                {
+                                    g_App.RecoveryKeySaved = true;
+                                    g_App.StatusMessage = "Recovery key saved successfully.";
+                                    g_App.StatusIsError = false;
+                                    g_App.StatusIsSuccess = true;
+                                    AddLog("[AUTH] Recovery key saved to external file.");
+                                }
+                                else if (!saveErr.empty())
+                                {
+                                    g_App.StatusMessage = saveErr;
+                                    g_App.StatusIsError = true;
+                                    g_App.StatusIsSuccess = false;
+                                    AddLog("[WARN] " + saveErr);
+                                }
+                            }
+                            ImGui::SameLine(0.0f, gap);
+                            if (StyledButton("Regenerate", ButtonVariant::Ghost, ImVec2(btnW, 28.0f)))
+                            {
+                                if (GenerateRecoveryKey())
+                                {
+                                    g_App.StatusMessage = "Generated a new recovery key. Remember to save it before encrypting.";
+                                    g_App.StatusIsError = false;
+                                    g_App.StatusIsSuccess = false;
+                                }
+                            }
+                        }
+                        ImGui::EndChild();
+                        ImGui::PopStyleVar(2);
+                        ImGui::PopStyleColor(2);
+
+                        ImGui::Dummy(ImVec2(0.0f, 2.0f));
+                        if (g_FontSmall) ImGui::PushFont(g_FontSmall);
+                        ImGui::Checkbox("I have saved this recovery key in a safe place (not on this drive)", &g_App.RecoveryKeySaved);
+                        if (g_FontSmall) ImGui::PopFont();
+                    }
+                    else
+                    {
+                        ImGui::Dummy(ImVec2(0.0f, 2.0f));
+                        ImGui::PushTextWrapPos(0.0f);
+                        if (g_FontSmall) ImGui::PushFont(g_FontSmall);
+                        ImGui::TextColored(Theme::Warning,
+                            "Warning: Without a recovery key, forgetting your passphrase makes all files permanently inaccessible.");
+                        if (g_FontSmall) ImGui::PopFont();
+                        ImGui::PopTextWrapPos();
+                    }
+
+                    bool canProtect = !g_App.EnableRecoveryKey || (g_App.HasGeneratedRecoveryKey && g_App.RecoveryKeySaved);
+                    ImGui::Dummy(ImVec2(0.0f, 4.0f));
+                    ImGui::BeginDisabled(!canProtect);
                     if (StyledButton(busy ? "Encrypting..." : "Encrypt & Protect Drive", ButtonVariant::Primary, ImVec2(contentW, 38.0f)))
                     {
                         size_t len = std::strlen(g_App.Password);
@@ -2107,10 +2532,16 @@ static void RenderActionCard(float cardWidth, float cardHeight)
                         else
                         {
                             std::string pw(g_App.Password, len);
+                            std::array<UCHAR, SENTRYONE_RECOVERY_KEY_SIZE> recKey = {};
+                            bool useRec = g_App.EnableRecoveryKey && g_App.HasGeneratedRecoveryKey;
+                            if (useRec)
+                                memcpy(recKey.data(), g_App.RecoveryKeyRaw, SENTRYONE_RECOVERY_KEY_SIZE);
                             ScrubPasswords();
-                            StartProtectMigration(g_App.TargetVolume, std::move(pw), g_App.EncryptAllNonZero);
+                            StartProtectMigration(g_App.TargetVolume, std::move(pw), g_App.EncryptAllNonZero, useRec, recKey);
+                            SecureZeroMemory(recKey.data(), recKey.size());
                         }
                     }
+                    ImGui::EndDisabled();
                     ImGui::EndDisabled();
                 }
             }
@@ -2140,6 +2571,103 @@ static void RenderActionCard(float cardWidth, float cardHeight)
                 }
                 ImGui::EndDisabled();
                 ImGui::EndDisabled();
+            }
+            else if (g_App.Mode == AppMode::ChangePassword)
+            {
+                if (g_FontTitle) ImGui::PushFont(g_FontTitle);
+                ImGui::TextColored(Theme::TextPrimary, "Change Password on %s", volTitle.c_str());
+                if (g_FontTitle) ImGui::PopFont();
+                RenderVolumeSubtitle();
+                ImGui::Dummy(ImVec2(0.0f, 10.0f));
+
+                if (g_App.TargetVolume.State != SentryOneStateProtectedUnlocked)
+                {
+                    ImGui::PushTextWrapPos(0.0f);
+                    ImGui::TextColored(Theme::Warning,
+                        "Unlock this drive first before changing its passphrase (%s).",
+                        SentryClient::StateToLabel(g_App.TargetVolume.State));
+                    ImGui::PopTextWrapPos();
+                }
+                else if (!g_App.TargetVolume.SupportsPassphraseReset)
+                {
+                    ImGui::PushTextWrapPos(0.0f);
+                    ImGui::TextColored(Theme::Warning,
+                        "This volume uses a legacy header format. Unprotect and re-protect it to enable instant passphrase changes.");
+                    ImGui::PopTextWrapPos();
+                }
+                else
+                {
+                    ImGui::PushTextWrapPos(0.0f);
+                    if (g_FontSmall) ImGui::PushFont(g_FontSmall);
+                    ImGui::TextColored(Theme::TextSecondary,
+                        g_App.TargetVolume.HasRecoveryKey
+                            ? "Updates the passphrase instantly without re-encrypting data. Your existing recovery key remains valid."
+                            : "Updates the passphrase instantly without re-encrypting data.");
+                    if (g_FontSmall) ImGui::PopFont();
+                    ImGui::PopTextWrapPos();
+                    ImGui::Dummy(ImVec2(0.0f, 10.0f));
+
+                    ImGuiInputTextFlags flags = g_App.ShowPassword ? 0 : ImGuiInputTextFlags_Password;
+                    PushInputStyle();
+                    ImGui::SetNextItemWidth(contentW - toggleW - spacing);
+                    ImGui::InputTextWithHint("##ChangePassNew", "Enter new passphrase...",
+                        g_App.Password, IM_ARRAYSIZE(g_App.Password), flags);
+                    PopInputStyle();
+
+                    ImGui::SameLine(0.0f, spacing);
+                    if (StyledButton(g_App.ShowPassword ? "Hide" : "Show", ButtonVariant::Secondary, ImVec2(toggleW, 36.0f)))
+                        g_App.ShowPassword = !g_App.ShowPassword;
+
+                    PushInputStyle();
+                    ImGui::SetNextItemWidth(contentW);
+                    ImGui::InputTextWithHint("##ChangePassConfirm", "Confirm new passphrase...",
+                        g_App.ConfirmPassword, IM_ARRAYSIZE(g_App.ConfirmPassword), flags);
+                    PopInputStyle();
+
+                    ImGui::Dummy(ImVec2(0.0f, 12.0f));
+                    if (StyledButton("Update Passphrase", ButtonVariant::Primary, ImVec2(contentW, 38.0f)))
+                    {
+                        size_t len = std::strlen(g_App.Password);
+                        if (len < 4)
+                        {
+                            g_App.StatusMessage = "Passphrase must be at least 4 characters.";
+                            g_App.StatusIsError = true;
+                            g_App.StatusIsSuccess = false;
+                        }
+                        else if (std::strcmp(g_App.Password, g_App.ConfirmPassword) != 0)
+                        {
+                            g_App.StatusMessage = "Passphrases do not match.";
+                            g_App.StatusIsError = true;
+                            g_App.StatusIsSuccess = false;
+                        }
+                        else
+                        {
+                            DWORD err = ERROR_SUCCESS;
+                            bool ok = SentryClient::ResetVolumePassphrase(g_App.TargetVolume.VolumeId, g_App.Password, len, &err);
+                            ScrubPasswords();
+                            if (ok)
+                            {
+                                RefreshVolumes();
+                                g_App.ShowPassword = false;
+                                g_App.StatusMessage = "Passphrase changed successfully.";
+                                g_App.StatusIsError = false;
+                                g_App.StatusIsSuccess = true;
+                                AddLog("[AUTH] Volume passphrase changed.");
+                                if (g_App.LaunchedFromCli)
+                                    g_App.ShouldQuit = true;
+                                else
+                                    g_App.Mode = AppMode::Manager;
+                            }
+                            else
+                            {
+                                g_App.StatusMessage = "Failed to change passphrase: " + SentryClient::FormatWin32Error(err);
+                                g_App.StatusIsError = true;
+                                g_App.StatusIsSuccess = false;
+                                AddLog("[ERR] " + g_App.StatusMessage);
+                            }
+                        }
+                    }
+                }
             }
             else if (g_App.Mode == AppMode::Lock)
             {
@@ -2191,20 +2719,43 @@ static void GetDesiredClientSize(AppMode mode, UINT& outW, UINT& outH)
     switch (mode)
     {
     case AppMode::Unlock:
-        outW = 440;
-        outH = g_App.StatusMessage.empty() ? 222 : 268;
+        if (g_App.PromptPassphraseReset)
+        {
+            outW = 470;
+            outH = g_App.StatusMessage.empty() ? 310 : 352;
+        }
+        else if (g_App.UseRecoveryUnlock)
+        {
+            outW = 470;
+            outH = g_App.StatusMessage.empty() ? 305 : 348;
+        }
+        else
+        {
+            outW = 440;
+            bool showRecLink = g_App.HasTargetVolume &&
+                               g_App.TargetVolume.State == SentryOneStateProtectedLocked &&
+                               g_App.TargetVolume.HasRecoveryKey;
+            outH = (showRecLink ? 260 : 222) + (g_App.StatusMessage.empty() ? 0 : 46);
+        }
         break;
     case AppMode::Lock:
         outW = 470;
         outH = g_App.StatusMessage.empty() ? 370 : 400;
+        break;
+    case AppMode::ChangePassword:
+        outW = 490;
+        outH = g_App.StatusMessage.empty() ? 390 : 424;
         break;
     case AppMode::Unprotect:
         outW = 500;
         outH = g_App.StatusMessage.empty() ? 425 : 455;
         break;
     case AppMode::Protect:
-        outW = 520;
-        outH = g_App.StatusMessage.empty() ? 504 : 536;
+        outW = 560;
+        if (g_App.EnableRecoveryKey)
+            outH = g_App.StatusMessage.empty() ? 660 : 704;
+        else
+            outH = g_App.StatusMessage.empty() ? 548 : 592;
         break;
     case AppMode::Manager:
     case AppMode::Advanced:
@@ -2327,7 +2878,12 @@ static void RenderUnlockCard(float cardWidth, float cardHeight)
             float titleX = topPos.x + 42.0f;
             ImGui::SetCursorPos(ImVec2(titleX, topPos.y));
             if (g_FontTitle) ImGui::PushFont(g_FontTitle);
-            ImGui::TextColored(Theme::TextPrimary, "Unlock %s", volTitle.c_str());
+            if (g_App.PromptPassphraseReset)
+                ImGui::TextColored(Theme::TextPrimary, "Set New Passphrase");
+            else if (g_App.UseRecoveryUnlock)
+                ImGui::TextColored(Theme::TextPrimary, "Recover %s", volTitle.c_str());
+            else
+                ImGui::TextColored(Theme::TextPrimary, "Unlock %s", volTitle.c_str());
             if (g_FontTitle) ImGui::PopFont();
 
             ImGui::SetCursorPos(ImVec2(titleX, topPos.y + 23.0f));
@@ -2338,6 +2894,9 @@ static void RenderUnlockCard(float cardWidth, float cardHeight)
             if (StyledButton("Volumes", ButtonVariant::Ghost, ImVec2(volsW, 28.0f)))
             {
                 ScrubPasswords();
+                ScrubRecoveryKey();
+                g_App.UseRecoveryUnlock = false;
+                g_App.PromptPassphraseReset = false;
                 g_App.Mode = AppMode::Manager;
                 g_App.StatusMessage.clear();
                 RefreshVolumes();
@@ -2345,7 +2904,7 @@ static void RenderUnlockCard(float cardWidth, float cardHeight)
 
             ImGui::SetCursorPos(ImVec2(topPos.x, topPos.y + 50.0f));
 
-            // Show error / status banner AT THE TOP above the password input
+            // Show error / status banner AT THE TOP above the input
             if (!g_App.StatusMessage.empty())
             {
                 ImVec4 accent = g_App.StatusIsError
@@ -2355,7 +2914,114 @@ static void RenderUnlockCard(float cardWidth, float cardHeight)
                 ImGui::Dummy(ImVec2(0.0f, 8.0f));
             }
 
-            if (g_App.TargetVolume.State != SentryOneStateProtectedLocked)
+            auto finishUnlockNavigation = [&](const SENTRYONE_VOLUME_INFO& unlockedVol) {
+                if (g_App.OpenAfterUnlock)
+                {
+                    SentryClient::OpenDriveInExplorer(unlockedVol.MountPoint);
+                    g_App.ShouldQuit = true;
+                }
+                else if (g_App.LaunchedFromCli)
+                {
+                    g_App.ShouldQuit = true;
+                }
+                else
+                {
+                    g_App.Mode = AppMode::Manager;
+                }
+            };
+
+            if (g_App.PromptPassphraseReset)
+            {
+                ImGui::PushTextWrapPos(0.0f);
+                if (g_FontSmall) ImGui::PushFont(g_FontSmall);
+                ImGui::TextColored(Theme::TextSecondary,
+                    "This drive is now unlocked. Choose a new passphrase so you can unlock normally next time, or skip for now.");
+                if (g_FontSmall) ImGui::PopFont();
+                ImGui::PopTextWrapPos();
+                ImGui::Dummy(ImVec2(0.0f, 8.0f));
+
+                const float toggleW = 68.0f;
+                const float spacing = 8.0f;
+                ImGuiInputTextFlags flags = g_App.ShowPassword ? 0 : ImGuiInputTextFlags_Password;
+
+                PushInputStyle();
+                ImGui::SetNextItemWidth(contentW - toggleW - spacing);
+                ImGui::InputTextWithHint("##NewPassInput", "Enter new passphrase...",
+                    g_App.Password, IM_ARRAYSIZE(g_App.Password), flags);
+                PopInputStyle();
+
+                ImGui::SameLine(0.0f, spacing);
+                if (StyledButton(g_App.ShowPassword ? "Hide" : "Show", ButtonVariant::Secondary, ImVec2(toggleW, 36.0f)))
+                    g_App.ShowPassword = !g_App.ShowPassword;
+
+                PushInputStyle();
+                ImGui::SetNextItemWidth(contentW);
+                ImGui::InputTextWithHint("##NewPassConfirm", "Confirm new passphrase...",
+                    g_App.ConfirmPassword, IM_ARRAYSIZE(g_App.ConfirmPassword), flags);
+                PopInputStyle();
+
+                ImGui::Dummy(ImVec2(0.0f, 10.0f));
+                const float gap = 8.0f;
+                const float skipW = 110.0f;
+                const float saveW = contentW - skipW - gap;
+                if (StyledButton("Save New Passphrase", ButtonVariant::Primary, ImVec2(saveW, 38.0f)))
+                {
+                    size_t len = std::strlen(g_App.Password);
+                    if (len < 4)
+                    {
+                        g_App.StatusMessage = "Passphrase must be at least 4 characters.";
+                        g_App.StatusIsError = true;
+                        g_App.StatusIsSuccess = false;
+                    }
+                    else if (std::strcmp(g_App.Password, g_App.ConfirmPassword) != 0)
+                    {
+                        g_App.StatusMessage = "Passphrases do not match.";
+                        g_App.StatusIsError = true;
+                        g_App.StatusIsSuccess = false;
+                    }
+                    else
+                    {
+                        DWORD err = ERROR_SUCCESS;
+                        bool ok = SentryClient::ResetVolumePassphrase(g_App.RecoveredVolume.VolumeId, g_App.Password, len, &err);
+                        ScrubPasswords();
+                        if (ok)
+                        {
+                            SENTRYONE_VOLUME_INFO volCopy = g_App.RecoveredVolume;
+                            g_App.PromptPassphraseReset = false;
+                            g_App.UseRecoveryUnlock = false;
+                            g_App.ShowPassword = false;
+                            g_App.TargetArg.clear();
+                            g_App.HasTargetVolume = false;
+                            RefreshVolumes();
+                            g_App.StatusMessage = "Passphrase updated successfully.";
+                            g_App.StatusIsError = false;
+                            g_App.StatusIsSuccess = true;
+                            AddLog("[AUTH] Passphrase updated via recovery session.");
+                            finishUnlockNavigation(volCopy);
+                        }
+                        else
+                        {
+                            g_App.StatusMessage = "Failed to update passphrase: " + SentryClient::FormatWin32Error(err);
+                            g_App.StatusIsError = true;
+                            g_App.StatusIsSuccess = false;
+                            AddLog("[ERR] " + g_App.StatusMessage);
+                        }
+                    }
+                }
+                ImGui::SameLine(0.0f, gap);
+                if (StyledButton(g_App.OpenAfterUnlock ? "Skip & Open" : "Skip", ButtonVariant::Secondary, ImVec2(skipW, 38.0f)))
+                {
+                    SENTRYONE_VOLUME_INFO volCopy = g_App.RecoveredVolume;
+                    ScrubPasswords();
+                    g_App.PromptPassphraseReset = false;
+                    g_App.UseRecoveryUnlock = false;
+                    g_App.ShowPassword = false;
+                    g_App.TargetArg.clear();
+                    g_App.HasTargetVolume = false;
+                    finishUnlockNavigation(volCopy);
+                }
+            }
+            else if (g_App.TargetVolume.State != SentryOneStateProtectedLocked)
             {
                 ImGui::PushTextWrapPos(0.0f);
                 ImGui::TextColored(Theme::Warning,
@@ -2367,6 +3033,93 @@ static void RenderUnlockCard(float cardWidth, float cardHeight)
                 {
                     SentryClient::OpenDriveInExplorer(g_App.TargetVolume.MountPoint);
                     if (g_App.LaunchedFromCli) g_App.ShouldQuit = true;
+                }
+            }
+            else if (g_App.UseRecoveryUnlock)
+            {
+                ImGui::PushTextWrapPos(0.0f);
+                if (g_FontSmall) ImGui::PushFont(g_FontSmall);
+                ImGui::TextColored(Theme::TextSecondary,
+                    "Paste or enter the 64-character recovery key saved when this drive was protected. Hyphens and spaces are optional.");
+                if (g_FontSmall) ImGui::PopFont();
+                ImGui::PopTextWrapPos();
+                ImGui::Dummy(ImVec2(0.0f, 6.0f));
+
+                PushInputStyle();
+                if (g_FontMono) ImGui::PushFont(g_FontMono);
+                ImGui::InputTextMultiline(
+                    "##RecoveryKeyInput",
+                    g_App.RecoveryKeyInput,
+                    IM_ARRAYSIZE(g_App.RecoveryKeyInput),
+                    ImVec2(contentW, 92.0f)
+                );
+                if (g_FontMono) ImGui::PopFont();
+                PopInputStyle();
+
+                ImGui::Dummy(ImVec2(0.0f, 10.0f));
+                if (StyledButton("Unlock with Recovery Key", ButtonVariant::Primary, ImVec2(contentW, 38.0f)))
+                {
+                    UCHAR rawKey[SENTRYONE_RECOVERY_KEY_SIZE] = {};
+                    if (!ParseRecoveryKeyHex(g_App.RecoveryKeyInput, rawKey))
+                    {
+                        g_App.StatusMessage = "Invalid recovery key format. Expected 64 hexadecimal characters (0-9, A-F).";
+                        g_App.StatusIsError = true;
+                        g_App.StatusIsSuccess = false;
+                        AddLog("[WARN] Invalid recovery key format entered.");
+                    }
+                    else
+                    {
+                        DWORD err = ERROR_SUCCESS;
+                        AddLog("[AUTH] Verifying recovery key inside SentryDrv...");
+                        bool ok = SentryClient::UnlockVolumeWithRecovery(g_App.TargetVolume.VolumeId, rawKey, &err);
+                        SecureZeroMemory(rawKey, sizeof(rawKey));
+                        ScrubRecoveryKey();
+
+                        if (ok)
+                        {
+                            SENTRYONE_VOLUME_INFO unlockedVol = g_App.TargetVolume;
+                            SentryClient::DismountVolume(unlockedVol, nullptr);
+                            RefreshVolumes();
+                            SentryClient::NotifyShellDriveChanged(unlockedVol.MountPoint);
+                            g_App.StatusMessage = "Volume unlocked with recovery key.";
+                            g_App.StatusIsError = false;
+                            g_App.StatusIsSuccess = true;
+                            AddLog("[AUTH] Volume unlocked via recovery key.");
+
+                            if (unlockedVol.SupportsPassphraseReset)
+                            {
+                                g_App.RecoveredVolume = unlockedVol;
+                                g_App.PromptPassphraseReset = true;
+                                g_App.UseRecoveryUnlock = false;
+                                g_App.ShowPassword = false;
+                                ScrubPasswords();
+                            }
+                            else
+                            {
+                                g_App.TargetArg.clear();
+                                g_App.HasTargetVolume = false;
+                                g_App.UseRecoveryUnlock = false;
+                                finishUnlockNavigation(unlockedVol);
+                            }
+                        }
+                        else
+                        {
+                            g_App.StatusMessage = SentryClient::FormatWin32Error(err);
+                            g_App.StatusIsError = true;
+                            g_App.StatusIsSuccess = false;
+                            AddLog("[ERR] Recovery unlock failed: " + g_App.StatusMessage);
+                        }
+                    }
+                }
+
+                ImGui::Dummy(ImVec2(0.0f, 6.0f));
+                if (StyledButton("Back to Password", ButtonVariant::Ghost, ImVec2(contentW, 28.0f)))
+                {
+                    ScrubRecoveryKey();
+                    g_App.UseRecoveryUnlock = false;
+                    g_App.StatusMessage.clear();
+                    g_App.StatusIsError = false;
+                    g_App.StatusIsSuccess = false;
                 }
             }
             else
@@ -2417,20 +3170,7 @@ static void RenderUnlockCard(float cardWidth, float cardHeight)
                             g_App.StatusIsError = false;
                             g_App.StatusIsSuccess = true;
                             AddLog("[AUTH] Volume unlocked.");
-
-                            if (g_App.OpenAfterUnlock)
-                            {
-                                SentryClient::OpenDriveInExplorer(unlockedVol.MountPoint);
-                                g_App.ShouldQuit = true;
-                            }
-                            else if (g_App.LaunchedFromCli)
-                            {
-                                g_App.ShouldQuit = true;
-                            }
-                            else
-                            {
-                                g_App.Mode = AppMode::Manager;
-                            }
+                            finishUnlockNavigation(unlockedVol);
                         }
                         else
                         {
@@ -2439,6 +3179,20 @@ static void RenderUnlockCard(float cardWidth, float cardHeight)
                             g_App.StatusIsSuccess = false;
                             AddLog("[ERR] Unlock failed: " + g_App.StatusMessage);
                         }
+                    }
+                }
+
+                if (g_App.TargetVolume.HasRecoveryKey)
+                {
+                    ImGui::Dummy(ImVec2(0.0f, 6.0f));
+                    if (StyledButton("Forgot password? Use Recovery Key", ButtonVariant::Ghost, ImVec2(contentW, 28.0f)))
+                    {
+                        ScrubPasswords();
+                        ScrubRecoveryKey();
+                        g_App.UseRecoveryUnlock = true;
+                        g_App.StatusMessage.clear();
+                        g_App.StatusIsError = false;
+                        g_App.StatusIsSuccess = false;
                     }
                 }
             }
@@ -2547,6 +3301,13 @@ static bool ParseCommandLine(PWSTR cmdLine, int& outExitCode)
             g_App.LaunchedFromCli = true;
             g_App.Mode = AppMode::Protect;
             g_App.TargetArg = argv[2];
+            g_App.EnableRecoveryKey = true;
+            if (!GenerateRecoveryKey())
+            {
+                g_App.StatusMessage = "Failed to generate a random recovery key via CNG.";
+                g_App.StatusIsError = true;
+                g_App.EnableRecoveryKey = false;
+            }
         }
         else if (_wcsicmp(cmd.c_str(), L"--unprotect") == 0 && argc >= 3)
         {
@@ -2558,6 +3319,12 @@ static bool ParseCommandLine(PWSTR cmdLine, int& outExitCode)
         {
             g_App.LaunchedFromCli = true;
             g_App.Mode = AppMode::Lock;
+            g_App.TargetArg = argv[2];
+        }
+        else if (_wcsicmp(cmd.c_str(), L"--change-password") == 0 && argc >= 3)
+        {
+            g_App.LaunchedFromCli = true;
+            g_App.Mode = AppMode::ChangePassword;
             g_App.TargetArg = argv[2];
         }
         else if (_wcsicmp(cmd.c_str(), L"--open") == 0 && argc >= 3)
@@ -2746,6 +3513,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
         g_App.MigrationThread.join();
 
     ScrubPasswords();
+    ScrubRecoveryKey();
 
     ClearVolumeIcons();
     ClearAppIconTexture();

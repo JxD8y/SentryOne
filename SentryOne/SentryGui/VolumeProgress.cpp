@@ -696,7 +696,8 @@ namespace SentryProgress
         bool isProtect,
         const char* passphraseUtf8,
         size_t passphraseLen,
-        bool encryptAllNonZero)
+        bool encryptAllNonZero,
+        const UCHAR* recoveryKey)
     {
         VolumeMigrationResult result;
         if (isProtect && SentryClient::IsSystemDrive(vol.MountPoint))
@@ -842,6 +843,7 @@ namespace SentryProgress
                 isProtect,
                 passphraseUtf8,
                 passphraseLen,
+                recoveryKey,
                 beginInfo,
                 &beginErr))
         {
@@ -1010,15 +1012,16 @@ namespace SentryProgress
         const SENTRYONE_VOLUME_INFO& vol,
         const char* passphraseUtf8,
         size_t passphraseLen,
-        bool encryptAllNonZero)
+        bool encryptAllNonZero,
+        const UCHAR* recoveryKey)
     {
-        return RunInPlaceTransform(hwndParent, vol, true, passphraseUtf8, passphraseLen, encryptAllNonZero);
+        return RunInPlaceTransform(hwndParent, vol, true, passphraseUtf8, passphraseLen, encryptAllNonZero, recoveryKey);
     }
 
     VolumeMigrationResult UnprotectVolumeWithProgress(
         HWND hwndParent,
         const SENTRYONE_VOLUME_INFO& vol)
     {
-        return RunInPlaceTransform(hwndParent, vol, false, nullptr, 0, false);
+        return RunInPlaceTransform(hwndParent, vol, false, nullptr, 0, false, nullptr);
     }
 }

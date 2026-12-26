@@ -75,12 +75,19 @@
         volExt->TransformOwner = NULL;
         volExt->TransitionInProgress = FALSE;
         volExt->HasKey = FALSE;
+        volExt->HeaderVersion = 0;
+        volExt->HasRecoveryKey = FALSE;
         volExt->KdfIterations = 0;
         volExt->TransformKdfIterations = 0;
+        volExt->TransformHasRecoveryKey = FALSE;
         RtlSecureZeroMemory(volExt->KeySalt, sizeof(volExt->KeySalt));
         RtlSecureZeroMemory(volExt->KeyVerifier, sizeof(volExt->KeyVerifier));
+        RtlSecureZeroMemory(&volExt->PasswordSlot, sizeof(volExt->PasswordSlot));
+        RtlSecureZeroMemory(&volExt->RecoverySlot, sizeof(volExt->RecoverySlot));
         RtlSecureZeroMemory(volExt->TransformSalt, sizeof(volExt->TransformSalt));
         RtlSecureZeroMemory(volExt->TransformVerifier, sizeof(volExt->TransformVerifier));
+        RtlSecureZeroMemory(&volExt->TransformPasswordSlot, sizeof(volExt->TransformPasswordSlot));
+        RtlSecureZeroMemory(&volExt->TransformRecoverySlot, sizeof(volExt->TransformRecoverySlot));
         if (volExt->State == SentryOneStateProtectedUnlocked) {
             volExt->State = SentryOneStateProtectedLocked;
         }
@@ -117,12 +124,19 @@
         volExt->TransformOwner = NULL;
         volExt->TransitionInProgress = FALSE;
         volExt->HasKey = FALSE;
+        volExt->HeaderVersion = 0;
+        volExt->HasRecoveryKey = FALSE;
         volExt->KdfIterations = 0;
         volExt->TransformKdfIterations = 0;
+        volExt->TransformHasRecoveryKey = FALSE;
         RtlSecureZeroMemory(volExt->KeySalt, sizeof(volExt->KeySalt));
         RtlSecureZeroMemory(volExt->KeyVerifier, sizeof(volExt->KeyVerifier));
+        RtlSecureZeroMemory(&volExt->PasswordSlot, sizeof(volExt->PasswordSlot));
+        RtlSecureZeroMemory(&volExt->RecoverySlot, sizeof(volExt->RecoverySlot));
         RtlSecureZeroMemory(volExt->TransformSalt, sizeof(volExt->TransformSalt));
         RtlSecureZeroMemory(volExt->TransformVerifier, sizeof(volExt->TransformVerifier));
+        RtlSecureZeroMemory(&volExt->TransformPasswordSlot, sizeof(volExt->TransformPasswordSlot));
+        RtlSecureZeroMemory(&volExt->TransformRecoverySlot, sizeof(volExt->TransformRecoverySlot));
         KeReleaseSpinLock(&volExt->StateLock, oldIrql);
 
         // 3. Wait for all other active IRPs on this device to finish

@@ -6,6 +6,8 @@ static ULONG             g_XtsKeyObjectLength = 0;
 
 static VOID DestroyCryptoKeyImmediate(_In_ __drv_freesMem(Mem) PSENTRYONE_CRYPTO_KEY Ctx)
 {
+    RtlSecureZeroMemory(Ctx->RawXtsKey, sizeof(Ctx->RawXtsKey));
+
     if (Ctx->KeyHandle != NULL) {
         BCryptDestroyKey(Ctx->KeyHandle);
         Ctx->KeyHandle = NULL;
@@ -165,6 +167,332 @@ BOOLEAN ConstantTimeEqual(
     return diff == 0;
 }
 
+static NTSTATUS ComputeHmacSha256(
+    _In_reads_bytes_(KeyLen) const UCHAR* Key,
+    _In_ ULONG KeyLen,
+    _In_reads_bytes_(DataLen) const UCHAR* Data,
+    _In_ ULONG DataLen,
+    _Out_writes_bytes_(32) PUCHAR OutMac
+)
+{
+    if (g_HmacSha256AlgHandle == NULL || Key == NULL || KeyLen == 0 || OutMac == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    BCRYPT_HASH_HANDLE hHash = NULL;
+    NTSTATUS status = BCryptCreateHash(
+        g_HmacSha256AlgHandle,
+        &hHash,
+        NULL,
+        0,
+        (PUCHAR)Key,
+        KeyLen,
+        0
+    );
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    if (Data != NULL && DataLen > 0) {
+        status = BCryptHashData(hHash, (PUCHAR)Data, DataLen, 0);
+    }
+    if (NT_SUCCESS(status)) {
+        status = BCryptFinishHash(hHash, OutMac, 32, 0);
+    }
+
+    BCryptDestroyHash(hHash);
+    return status;
+}
+
+static NTSTATUS DeriveSlotWrapKeysFromRecoveryKey(
+    _In_reads_bytes_(SENTRYONE_RECOVERY_KEY_SIZE) const UCHAR* RecoveryKey,
+    _In_reads_bytes_(SENTRYONE_SALT_SIZE) const UCHAR* Salt,
+    _Out_writes_bytes_(32) PUCHAR OutEncKey,
+    _Out_writes_bytes_(32) PUCHAR OutMacKey
+)
+{
+    // HKDF-like expansion using HMAC-SHA256 with domain separation.
+    // The recovery key carries 256 bits of CSPRNG entropy.
+    static const UCHAR prefixEnc[] = "SentryOne-RecEnc-v4";
+    static const UCHAR prefixMac[] = "SentryOne-RecMac-v4";
+    UCHAR msg[sizeof(prefixEnc) - 1 + SENTRYONE_SALT_SIZE];
+
+    RtlCopyMemory(msg, prefixEnc, sizeof(prefixEnc) - 1);
+    RtlCopyMemory(msg + sizeof(prefixEnc) - 1, Salt, SENTRYONE_SALT_SIZE);
+    NTSTATUS status = ComputeHmacSha256(RecoveryKey, SENTRYONE_RECOVERY_KEY_SIZE, msg, sizeof(msg), OutEncKey);
+
+    if (NT_SUCCESS(status)) {
+        RtlCopyMemory(msg, prefixMac, sizeof(prefixMac) - 1);
+        RtlCopyMemory(msg + sizeof(prefixMac) - 1, Salt, SENTRYONE_SALT_SIZE);
+        status = ComputeHmacSha256(RecoveryKey, SENTRYONE_RECOVERY_KEY_SIZE, msg, sizeof(msg), OutMacKey);
+    }
+
+    RtlSecureZeroMemory(msg, sizeof(msg));
+    return status;
+}
+
+static NTSTATUS ComputeSlotKeystreamAndTag(
+    _In_reads_bytes_(32) const UCHAR* EncKey,
+    _In_reads_bytes_(32) const UCHAR* MacKey,
+    _In_ ULONG SlotId,
+    _In_ const SENTRYONE_KEY_SLOT* Slot,
+    _Out_writes_bytes_(SENTRYONE_XTS_KEY_SIZE) PUCHAR OutKeystream,
+    _Out_writes_bytes_(SENTRYONE_SLOT_TAG_SIZE) PUCHAR OutTag
+)
+{
+    static const UCHAR ksLabel[5] = { 'S', '1', '-', 'K', 'S' };
+    static const UCHAR macLabel[6] = { 'S', '1', '-', 'M', 'A', 'C' };
+
+    UCHAR ksInput[sizeof(ksLabel) + SENTRYONE_SLOT_IV_SIZE + 1];
+    RtlCopyMemory(ksInput, ksLabel, sizeof(ksLabel));
+    RtlCopyMemory(ksInput + sizeof(ksLabel), Slot->Iv, SENTRYONE_SLOT_IV_SIZE);
+
+    ksInput[sizeof(ksInput) - 1] = 0x00;
+    NTSTATUS status = ComputeHmacSha256(EncKey, 32, ksInput, sizeof(ksInput), OutKeystream);
+    if (NT_SUCCESS(status)) {
+        ksInput[sizeof(ksInput) - 1] = 0x01;
+        status = ComputeHmacSha256(EncKey, 32, ksInput, sizeof(ksInput), OutKeystream + 32);
+    }
+    RtlSecureZeroMemory(ksInput, sizeof(ksInput));
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    UCHAR macInput[sizeof(macLabel) + sizeof(ULONG) + sizeof(ULONG) + sizeof(ULONG) +
+                   SENTRYONE_SALT_SIZE + SENTRYONE_SLOT_IV_SIZE + SENTRYONE_XTS_KEY_SIZE];
+    ULONG pos = 0;
+    RtlCopyMemory(macInput + pos, macLabel, sizeof(macLabel)); pos += sizeof(macLabel);
+    RtlCopyMemory(macInput + pos, &SlotId, sizeof(SlotId)); pos += sizeof(SlotId);
+    RtlCopyMemory(macInput + pos, &Slot->Flags, sizeof(Slot->Flags)); pos += sizeof(Slot->Flags);
+    RtlCopyMemory(macInput + pos, &Slot->KdfIterations, sizeof(Slot->KdfIterations)); pos += sizeof(Slot->KdfIterations);
+    RtlCopyMemory(macInput + pos, Slot->Salt, SENTRYONE_SALT_SIZE); pos += SENTRYONE_SALT_SIZE;
+    RtlCopyMemory(macInput + pos, Slot->Iv, SENTRYONE_SLOT_IV_SIZE); pos += SENTRYONE_SLOT_IV_SIZE;
+    RtlCopyMemory(macInput + pos, Slot->WrappedVmk, SENTRYONE_XTS_KEY_SIZE); pos += SENTRYONE_XTS_KEY_SIZE;
+
+    status = ComputeHmacSha256(MacKey, 32, macInput, pos, OutTag);
+    RtlSecureZeroMemory(macInput, sizeof(macInput));
+    return status;
+}
+
+static NTSTATUS WrapVmkWithDerivedKeys(
+    _In_reads_bytes_(32) const UCHAR* EncKey,
+    _In_reads_bytes_(32) const UCHAR* MacKey,
+    _In_ ULONG SlotId,
+    _In_reads_bytes_(SENTRYONE_XTS_KEY_SIZE) const UCHAR* Vmk,
+    _Inout_ PSENTRYONE_KEY_SLOT Slot
+)
+{
+    UCHAR ksInput[5 + SENTRYONE_SLOT_IV_SIZE + 1] = { 'S', '1', '-', 'K', 'S' };
+    UCHAR keystream[SENTRYONE_XTS_KEY_SIZE];
+    RtlCopyMemory(ksInput + 5, Slot->Iv, SENTRYONE_SLOT_IV_SIZE);
+
+    ksInput[sizeof(ksInput) - 1] = 0x00;
+    NTSTATUS status = ComputeHmacSha256(EncKey, 32, ksInput, sizeof(ksInput), keystream);
+    if (NT_SUCCESS(status)) {
+        ksInput[sizeof(ksInput) - 1] = 0x01;
+        status = ComputeHmacSha256(EncKey, 32, ksInput, sizeof(ksInput), keystream + 32);
+    }
+    RtlSecureZeroMemory(ksInput, sizeof(ksInput));
+
+    if (NT_SUCCESS(status)) {
+        for (ULONG i = 0; i < SENTRYONE_XTS_KEY_SIZE; i++) {
+            Slot->WrappedVmk[i] = Vmk[i] ^ keystream[i];
+        }
+        status = ComputeSlotKeystreamAndTag(EncKey, MacKey, SlotId, Slot, keystream, Slot->Tag);
+    }
+
+    RtlSecureZeroMemory(keystream, sizeof(keystream));
+    return status;
+}
+
+NTSTATUS WrapVmkWithPassphrase(
+    _In_reads_bytes_(PassphraseLen) const UCHAR* Passphrase,
+    _In_ ULONG PassphraseLen,
+    _In_ ULONG Iterations,
+    _In_reads_bytes_(SENTRYONE_XTS_KEY_SIZE) const UCHAR* Vmk,
+    _Out_ PSENTRYONE_KEY_SLOT OutSlot
+)
+{
+    if (g_HmacSha256AlgHandle == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (Passphrase == NULL || PassphraseLen == 0 || PassphraseLen > SENTRYONE_MAX_PASSPHRASE_LEN ||
+        Iterations == 0 || Iterations > SENTRYONE_MAX_PBKDF2_ITERATIONS || Vmk == NULL || OutSlot == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    RtlZeroMemory(OutSlot, sizeof(*OutSlot));
+    OutSlot->Flags = SENTRYONE_SLOT_FLAG_USED;
+    OutSlot->KdfIterations = Iterations;
+
+    NTSTATUS status = GenerateRandomBytes(OutSlot->Salt, SENTRYONE_SALT_SIZE);
+    if (NT_SUCCESS(status)) {
+        status = GenerateRandomBytes(OutSlot->Iv, SENTRYONE_SLOT_IV_SIZE);
+    }
+
+    UCHAR derived[64];
+    if (NT_SUCCESS(status)) {
+        status = BCryptDeriveKeyPBKDF2(
+            g_HmacSha256AlgHandle,
+            (PUCHAR)Passphrase,
+            PassphraseLen,
+            OutSlot->Salt,
+            SENTRYONE_SALT_SIZE,
+            (ULONGLONG)Iterations,
+            derived,
+            sizeof(derived),
+            0
+        );
+    }
+    if (NT_SUCCESS(status)) {
+        status = WrapVmkWithDerivedKeys(derived, derived + 32, SENTRYONE_SLOT_ID_PASSPHRASE, Vmk, OutSlot);
+    }
+
+    RtlSecureZeroMemory(derived, sizeof(derived));
+    if (!NT_SUCCESS(status)) {
+        RtlSecureZeroMemory(OutSlot, sizeof(*OutSlot));
+    }
+    return status;
+}
+
+NTSTATUS UnwrapVmkWithPassphrase(
+    _In_reads_bytes_(PassphraseLen) const UCHAR* Passphrase,
+    _In_ ULONG PassphraseLen,
+    _In_ const SENTRYONE_KEY_SLOT* Slot,
+    _Out_writes_bytes_(SENTRYONE_XTS_KEY_SIZE) PUCHAR OutVmk
+)
+{
+    RtlZeroMemory(OutVmk, SENTRYONE_XTS_KEY_SIZE);
+
+    if (g_HmacSha256AlgHandle == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (Passphrase == NULL || PassphraseLen == 0 || PassphraseLen > SENTRYONE_MAX_PASSPHRASE_LEN ||
+        Slot == NULL || (Slot->Flags & SENTRYONE_SLOT_FLAG_USED) == 0 ||
+        Slot->KdfIterations == 0 || Slot->KdfIterations > SENTRYONE_MAX_PBKDF2_ITERATIONS) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    UCHAR derived[64];
+    UCHAR keystream[SENTRYONE_XTS_KEY_SIZE];
+    UCHAR expectedTag[SENTRYONE_SLOT_TAG_SIZE];
+
+    NTSTATUS status = BCryptDeriveKeyPBKDF2(
+        g_HmacSha256AlgHandle,
+        (PUCHAR)Passphrase,
+        PassphraseLen,
+        (PUCHAR)Slot->Salt,
+        SENTRYONE_SALT_SIZE,
+        (ULONGLONG)Slot->KdfIterations,
+        derived,
+        sizeof(derived),
+        0
+    );
+    if (NT_SUCCESS(status)) {
+        status = ComputeSlotKeystreamAndTag(
+            derived, derived + 32, SENTRYONE_SLOT_ID_PASSPHRASE, Slot, keystream, expectedTag
+        );
+    }
+    if (NT_SUCCESS(status)) {
+        if (!ConstantTimeEqual(expectedTag, Slot->Tag, SENTRYONE_SLOT_TAG_SIZE)) {
+            status = STATUS_WRONG_PASSWORD;
+        }
+        else {
+            for (ULONG i = 0; i < SENTRYONE_XTS_KEY_SIZE; i++) {
+                OutVmk[i] = Slot->WrappedVmk[i] ^ keystream[i];
+            }
+        }
+    }
+
+    RtlSecureZeroMemory(derived, sizeof(derived));
+    RtlSecureZeroMemory(keystream, sizeof(keystream));
+    RtlSecureZeroMemory(expectedTag, sizeof(expectedTag));
+    return status;
+}
+
+NTSTATUS WrapVmkWithRecoveryKey(
+    _In_reads_bytes_(SENTRYONE_RECOVERY_KEY_SIZE) const UCHAR* RecoveryKey,
+    _In_reads_bytes_(SENTRYONE_XTS_KEY_SIZE) const UCHAR* Vmk,
+    _Out_ PSENTRYONE_KEY_SLOT OutSlot
+)
+{
+    if (g_HmacSha256AlgHandle == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (RecoveryKey == NULL || Vmk == NULL || OutSlot == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    RtlZeroMemory(OutSlot, sizeof(*OutSlot));
+    OutSlot->Flags = SENTRYONE_SLOT_FLAG_USED;
+    OutSlot->KdfIterations = 0;
+
+    NTSTATUS status = GenerateRandomBytes(OutSlot->Salt, SENTRYONE_SALT_SIZE);
+    if (NT_SUCCESS(status)) {
+        status = GenerateRandomBytes(OutSlot->Iv, SENTRYONE_SLOT_IV_SIZE);
+    }
+
+    UCHAR encKey[32];
+    UCHAR macKey[32];
+    if (NT_SUCCESS(status)) {
+        status = DeriveSlotWrapKeysFromRecoveryKey(RecoveryKey, OutSlot->Salt, encKey, macKey);
+    }
+    if (NT_SUCCESS(status)) {
+        status = WrapVmkWithDerivedKeys(encKey, macKey, SENTRYONE_SLOT_ID_RECOVERY, Vmk, OutSlot);
+    }
+
+    RtlSecureZeroMemory(encKey, sizeof(encKey));
+    RtlSecureZeroMemory(macKey, sizeof(macKey));
+    if (!NT_SUCCESS(status)) {
+        RtlSecureZeroMemory(OutSlot, sizeof(*OutSlot));
+    }
+    return status;
+}
+
+NTSTATUS UnwrapVmkWithRecoveryKey(
+    _In_reads_bytes_(SENTRYONE_RECOVERY_KEY_SIZE) const UCHAR* RecoveryKey,
+    _In_ const SENTRYONE_KEY_SLOT* Slot,
+    _Out_writes_bytes_(SENTRYONE_XTS_KEY_SIZE) PUCHAR OutVmk
+)
+{
+    RtlZeroMemory(OutVmk, SENTRYONE_XTS_KEY_SIZE);
+
+    if (g_HmacSha256AlgHandle == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (RecoveryKey == NULL || Slot == NULL || (Slot->Flags & SENTRYONE_SLOT_FLAG_USED) == 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    UCHAR encKey[32];
+    UCHAR macKey[32];
+    UCHAR keystream[SENTRYONE_XTS_KEY_SIZE];
+    UCHAR expectedTag[SENTRYONE_SLOT_TAG_SIZE];
+
+    NTSTATUS status = DeriveSlotWrapKeysFromRecoveryKey(RecoveryKey, Slot->Salt, encKey, macKey);
+    if (NT_SUCCESS(status)) {
+        status = ComputeSlotKeystreamAndTag(
+            encKey, macKey, SENTRYONE_SLOT_ID_RECOVERY, Slot, keystream, expectedTag
+        );
+    }
+    if (NT_SUCCESS(status)) {
+        if (!ConstantTimeEqual(expectedTag, Slot->Tag, SENTRYONE_SLOT_TAG_SIZE)) {
+            status = STATUS_WRONG_PASSWORD;
+        }
+        else {
+            for (ULONG i = 0; i < SENTRYONE_XTS_KEY_SIZE; i++) {
+                OutVmk[i] = Slot->WrappedVmk[i] ^ keystream[i];
+            }
+        }
+    }
+
+    RtlSecureZeroMemory(encKey, sizeof(encKey));
+    RtlSecureZeroMemory(macKey, sizeof(macKey));
+    RtlSecureZeroMemory(keystream, sizeof(keystream));
+    RtlSecureZeroMemory(expectedTag, sizeof(expectedTag));
+    return status;
+}
+
 NTSTATUS CreateCryptoKeyContext(
     _In_ PDEVICE_OBJECT DeviceObject,
     _In_reads_bytes_(SENTRYONE_XTS_KEY_SIZE) const UCHAR* XtsKey,
@@ -233,6 +561,7 @@ NTSTATUS CreateCryptoKeyContext(
         return status;
     }
 
+    RtlCopyMemory(ctx->RawXtsKey, XtsKey, SENTRYONE_XTS_KEY_SIZE);
     ctx->VolExt = (PVOLUME_FILTER_EXTENSION)DeviceObject->DeviceExtension;
     ctx->HoldsRemoveLock = FALSE;
     ctx->SparseMode = SparseMode;
