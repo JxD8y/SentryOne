@@ -23,6 +23,34 @@ namespace SentryClient
     bool LockVolume(ULONG volumeId, DWORD* outError = nullptr);
     bool UnprotectVolume(ULONG volumeId, DWORD* outError = nullptr);
 
+    // Chunked, progress-reported transform session helpers (single control handle per session)
+    bool BeginTransformSession(
+        HANDLE hDev,
+        ULONG volumeId,
+        bool isProtect,
+        const char* passphraseUtf8,
+        size_t passphraseLen,
+        SENTRYONE_TRANSFORM_BEGIN_RESPONSE& outInfo,
+        DWORD* outError = nullptr
+    );
+    bool TransformSessionRange(
+        HANDLE hDev,
+        ULONG volumeId,
+        ULONGLONG offset,
+        ULONGLONG length,
+        bool encrypt,
+        SENTRYONE_TRANSFORM_RANGE_RESPONSE& outResult,
+        DWORD* outError = nullptr
+    );
+    bool EndTransformSession(
+        HANDLE hDev,
+        ULONG volumeId,
+        bool commit,
+        DWORD* outError = nullptr
+    );
+
+    bool LockVolumeHandle(const SENTRYONE_VOLUME_INFO& vol, HANDLE* outLockedHandle, DWORD* outError = nullptr);
+    bool DismountVolumeHandle(HANDLE hLockedHandle, DWORD* outError = nullptr);
     bool LockAndDismountVolume(const SENTRYONE_VOLUME_INFO& vol, HANDLE* outLockedHandle, DWORD* outError = nullptr);
     bool DismountVolume(const SENTRYONE_VOLUME_INFO& vol, DWORD* outError = nullptr);
     bool GetVolumeSizeBytes(const SENTRYONE_VOLUME_INFO& vol, ULONGLONG& outBytes, DWORD* outError = nullptr);

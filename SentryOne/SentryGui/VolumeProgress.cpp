@@ -2,20 +2,63 @@
 
 #include <shlobj.h>
 #include <shldisp.h>
-#include <shlwapi.h>
-#include <vector>
+#include <winioctl.h>
 #include <algorithm>
+#include <cstddef>
+#include <string>
+#include <vector>
 
 #pragma comment(lib, "ole32.lib")
-#pragma comment(lib, "shlwapi.lib")
 
 namespace SentryProgress
 {
-    struct FileEntry
+    static constexpr ULONGLONG kHeaderSize = 4096ULL;
+    static constexpr ULONGLONG kReservedTail = kHeaderSize * 2ULL;
+    static constexpr ULONGLONG kSectorSize = 512ULL;
+    static constexpr ULONGLONG kMinVolumeSize = 64ULL * 1024ULL;
+    static constexpr ULONGLONG kRangeBatchSize = 4ULL * 1024ULL * 1024ULL; // 4 MB per IOCTL for smooth progress
+    static constexpr ULONGLONG kMetadataHeadBytes = 64ULL * 1024ULL;
+    static constexpr size_t    kBitmapChunkBytes = 1024ULL * 1024ULL;      // 1 MB bitmap query buffer
+
+    struct ByteExtent
     {
-        std::wstring RelativePath;
-        ULONGLONG    Size = 0;
+        ULONGLONG Offset;
+        ULONGLONG Length;
     };
+
+    static std::wstring FormatBytesW(ULONGLONG bytes)
+    {
+        const wchar_t* units[] = { L"B", L"KB", L"MB", L"GB", L"TB" };
+        double val = (double)bytes;
+        int idx = 0;
+        while (val >= 1024.0 && idx < 4)
+        {
+            val /= 1024.0;
+            idx++;
+        }
+        wchar_t buf[64] = {};
+        if (idx == 0)
+            swprintf_s(buf, L"%llu %s", bytes, units[idx]);
+        else
+            swprintf_s(buf, L"%.1f %s", val, units[idx]);
+        return buf;
+    }
+
+    static std::wstring FormatDriveDisplay(const SENTRYONE_VOLUME_INFO& vol, const std::wstring& mountRoot, bool hasMount)
+    {
+        if (hasMount && mountRoot.size() >= 2)
+        {
+            if (mountRoot.size() == 3 && mountRoot[1] == L':' && mountRoot[2] == L'\\')
+            {
+                std::wstring s = L"Drive ";
+                s += mountRoot[0];
+                s += L":";
+                return s;
+            }
+            return mountRoot;
+        }
+        return vol.DeviceName;
+    }
 
     struct ProgressDialogGuard
     {
@@ -28,7 +71,7 @@ namespace SentryProgress
             ComInit = SUCCEEDED(hrCo);
         }
 
-        bool Start(HWND hwndParent, LPCWSTR title, LPCWSTR initialLine)
+        bool Start(HWND hwndParent, LPCWSTR title, LPCWSTR line1, LPCWSTR line2, LPCWSTR cancelMsg)
         {
             HRESULT hr = CoCreateInstance(
                 CLSID_ProgressDialog,
@@ -40,9 +83,9 @@ namespace SentryProgress
                 return false;
 
             Dialog->SetTitle(title);
-            Dialog->SetLine(1, initialLine, FALSE, nullptr);
-            Dialog->SetLine(2, L"Scanning files...", TRUE, nullptr);
-            Dialog->SetCancelMsg(L"Cancelling safely — no files have been modified yet...", nullptr);
+            if (cancelMsg) Dialog->SetCancelMsg(cancelMsg, nullptr);
+            if (line1) Dialog->SetLine(1, line1, FALSE, nullptr);
+            if (line2) Dialog->SetLine(2, line2, FALSE, nullptr);
 
             hr = Dialog->StartProgressDialog(
                 hwndParent,
@@ -50,20 +93,36 @@ namespace SentryProgress
                 PROGDLG_NORMAL | PROGDLG_AUTOTIME | PROGDLG_NOMINIMIZE,
                 nullptr
             );
+            if (SUCCEEDED(hr))
+            {
+                Dialog->SetProgress64(0, 100);
+            }
             return SUCCEEDED(hr);
         }
 
-        void Update(ULONGLONG completed, ULONGLONG total, LPCWSTR line1, LPCWSTR line2)
+        void UpdateLines(LPCWSTR line1, LPCWSTR line2)
         {
             if (!Dialog) return;
             if (line1) Dialog->SetLine(1, line1, FALSE, nullptr);
-            if (line2) Dialog->SetLine(2, line2, TRUE, nullptr);
-            Dialog->SetProgress64(completed, total > 0 ? total : 1);
+            if (line2) Dialog->SetLine(2, line2, FALSE, nullptr);
         }
 
-        bool Cancelled() const
+        void SetProgress(ULONGLONG completed, ULONGLONG total)
         {
-            return Dialog && Dialog->HasUserCancelled();
+            if (!Dialog) return;
+            if (total == 0) total = 1;
+            if (completed > total) completed = total;
+            Dialog->SetProgress64(completed, total);
+        }
+
+        void ResetTimer()
+        {
+            if (Dialog) Dialog->Timer(PDTIMER_RESET, nullptr);
+        }
+
+        bool HasUserCancelled() const
+        {
+            return Dialog && Dialog->HasUserCancelled() != FALSE;
         }
 
         void Close()
@@ -86,14 +145,6 @@ namespace SentryProgress
         }
     };
 
-    static bool IsSystemExcludedFolder(LPCWSTR name)
-    {
-        return _wcsicmp(name, L"System Volume Information") == 0 ||
-               _wcsicmp(name, L"$RECYCLE.BIN") == 0 ||
-               _wcsicmp(name, L"Recovery") == 0 ||
-               _wcsicmp(name, L"Config.Msi") == 0;
-    }
-
     static bool NormalizeMountRoot(LPCWSTR mountPoint, std::wstring& outRoot)
     {
         outRoot.clear();
@@ -107,318 +158,545 @@ namespace SentryProgress
             return true;
         }
 
-        // Folder-mounted volume (e.g., C:\Mount\Vol)
         outRoot = mountPoint;
         if (outRoot.back() != L'\\' && outRoot.back() != L'/')
             outRoot += L'\\';
         return true;
     }
 
-    static std::wstring ToLongPath(const std::wstring& path)
+    static ULONGLONG AlignDown(ULONGLONG value, ULONGLONG alignment)
     {
-        if (path.size() < 240 || path.rfind(L"\\\\?\\", 0) == 0)
-            return path;
-        if (path.rfind(L"\\\\", 0) == 0)
-            return L"\\\\?\\UNC\\" + path.substr(2);
-        return L"\\\\?\\" + path;
+        return value & ~(alignment - 1ULL);
     }
 
-    static bool CollectFilesRecursive(
-        const std::wstring& rootDir,
-        const std::wstring& relDir,
-        std::vector<FileEntry>& outFiles,
-        std::vector<std::wstring>& outDirs,
-        ULONGLONG& outTotalBytes,
-        ProgressDialogGuard& dlg,
-        bool& outCancelled,
-        DWORD& outError)
+    static ULONGLONG AlignUp(ULONGLONG value, ULONGLONG alignment)
     {
-        outCancelled = false;
-        outError = ERROR_SUCCESS;
+        ULONGLONG rem = value % alignment;
+        if (rem == 0) return value;
+        if (value > ULLONG_MAX - (alignment - rem)) return value;
+        return value + (alignment - rem);
+    }
 
-        if (dlg.Cancelled())
+    static void CoalesceAndClampExtents(std::vector<ByteExtent>& extents, ULONGLONG maxLength)
+    {
+        std::vector<ByteExtent> aligned;
+        aligned.reserve(extents.size());
+
+        for (const auto& e : extents)
         {
-            outCancelled = true;
-            return false;
-        }
-
-        std::wstring searchPath = rootDir;
-        if (!relDir.empty())
-        {
-            searchPath += relDir;
-            if (searchPath.back() != L'\\') searchPath += L'\\';
-        }
-        searchPath += L"*";
-
-        WIN32_FIND_DATAW fd = {};
-        HANDLE hFind = FindFirstFileW(ToLongPath(searchPath).c_str(), &fd);
-        if (hFind == INVALID_HANDLE_VALUE)
-        {
-            DWORD err = GetLastError();
-            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_NO_MORE_FILES)
-                return true;
-            outError = err;
-            return false;
-        }
-
-        do
-        {
-            if (dlg.Cancelled())
-            {
-                FindClose(hFind);
-                outCancelled = true;
-                return false;
-            }
-
-            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0)
+            if (e.Length == 0 || e.Offset >= maxLength)
                 continue;
 
-            if (relDir.empty() && IsSystemExcludedFolder(fd.cFileName))
-                continue;
+            ULONGLONG rawEnd = (e.Length > maxLength - e.Offset) ? maxLength : (e.Offset + e.Length);
+            ULONGLONG start = AlignDown(e.Offset, kSectorSize);
+            ULONGLONG end = AlignUp(rawEnd, kSectorSize);
+            if (end > maxLength)
+                end = AlignDown(maxLength, kSectorSize);
+            if (end > start)
+                aligned.push_back({ start, end - start });
+        }
 
-            std::wstring relPath = relDir.empty() ? fd.cFileName : (relDir + L"\\" + fd.cFileName);
+        if (aligned.empty())
+        {
+            extents.clear();
+            return;
+        }
 
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        std::sort(aligned.begin(), aligned.end(), [](const ByteExtent& a, const ByteExtent& b) {
+            if (a.Offset != b.Offset) return a.Offset < b.Offset;
+            return a.Length < b.Length;
+        });
+
+        std::vector<ByteExtent> merged;
+        merged.reserve(aligned.size());
+        merged.push_back(aligned[0]);
+
+        for (size_t i = 1; i < aligned.size(); i++)
+        {
+            ByteExtent& last = merged.back();
+            ULONGLONG lastEnd = last.Offset + last.Length;
+            ULONGLONG curEnd = aligned[i].Offset + aligned[i].Length;
+            if (aligned[i].Offset <= lastEnd)
             {
-                if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
-                    continue;
-                outDirs.push_back(relPath);
-                if (!CollectFilesRecursive(rootDir, relPath, outFiles, outDirs, outTotalBytes, dlg, outCancelled, outError))
-                {
-                    FindClose(hFind);
-                    return false;
-                }
+                if (curEnd > lastEnd)
+                    last.Length = curEnd - last.Offset;
             }
             else
             {
-                ULARGE_INTEGER sz;
-                sz.LowPart = fd.nFileSizeLow;
-                sz.HighPart = fd.nFileSizeHigh;
-                outFiles.push_back({ relPath, sz.QuadPart });
-                outTotalBytes += sz.QuadPart;
+                merged.push_back(aligned[i]);
             }
-        } while (FindNextFileW(hFind, &fd));
+        }
 
-        FindClose(hFind);
+        extents.swap(merged);
+    }
+
+    static bool QueryNtfsVolumeData(HANDLE hVol, NTFS_VOLUME_DATA_BUFFER& outData)
+    {
+        ZeroMemory(&outData, sizeof(outData));
+        DWORD br = 0;
+        return DeviceIoControl(
+            hVol,
+            FSCTL_GET_NTFS_VOLUME_DATA,
+            nullptr, 0,
+            &outData, sizeof(outData),
+            &br,
+            nullptr
+        ) != FALSE && br >= sizeof(outData);
+    }
+
+    // Enumerates allocated (used) byte extents from the mounted filesystem's volume bitmap.
+    // Accounts for FAT32/exFAT reserved/FAT regions via FSCTL_GET_RETRIEVAL_POINTER_BASE
+    // and NTFS's trailing backup boot sector via FSCTL_GET_NTFS_VOLUME_DATA.
+    static bool QueryUsedByteExtents(
+        HANDLE hVol,
+        const std::wstring& mountRoot,
+        bool hasMount,
+        const std::wstring& fsName,
+        ULONGLONG limitLength,
+        std::vector<ByteExtent>& outExtents,
+        bool& outUsedBitmap,
+        bool* outTailClusterAllocated = nullptr,
+        ULONGLONG tailCheckStart = 0,
+        ULONGLONG tailCheckEnd = 0)
+    {
+        outExtents.clear();
+        outUsedBitmap = false;
+        if (outTailClusterAllocated) *outTailClusterAllocated = false;
+
+        if (!hasMount || hVol == INVALID_HANDLE_VALUE || limitLength == 0)
+            return false;
+
+        bool isNtfs = (_wcsicmp(fsName.c_str(), L"NTFS") == 0);
+        ULONGLONG bytesPerSector = 0;
+        ULONGLONG bytesPerCluster = 0;
+        ULONGLONG ntfsDataEndBytes = 0;
+        ULONGLONG ntfsBackupBootStart = 0;
+        ULONGLONG ntfsBackupBootEnd = 0;
+
+        if (isNtfs)
+        {
+            NTFS_VOLUME_DATA_BUFFER ntfsData = {};
+            if (!QueryNtfsVolumeData(hVol, ntfsData) ||
+                ntfsData.BytesPerSector == 0 ||
+                ntfsData.BytesPerCluster == 0)
+            {
+                return false;
+            }
+            bytesPerSector = (ULONGLONG)ntfsData.BytesPerSector;
+            bytesPerCluster = (ULONGLONG)ntfsData.BytesPerCluster;
+            if (ntfsData.TotalClusters.QuadPart > 0)
+                ntfsDataEndBytes = (ULONGLONG)ntfsData.TotalClusters.QuadPart * bytesPerCluster;
+            if (ntfsData.NumberSectors.QuadPart > 0)
+            {
+                ntfsBackupBootStart = (ULONGLONG)ntfsData.NumberSectors.QuadPart * bytesPerSector;
+                ntfsBackupBootEnd = ntfsBackupBootStart + bytesPerSector;
+            }
+        }
+        else
+        {
+            DWORD spc = 0;
+            DWORD bps = 0;
+            if (!GetDiskFreeSpaceW(mountRoot.c_str(), &spc, &bps, nullptr, nullptr) || spc == 0 || bps == 0)
+                return false;
+            bytesPerSector = (ULONGLONG)bps;
+            bytesPerCluster = (ULONGLONG)spc * (ULONGLONG)bps;
+        }
+
+        // Determine where LCN 0 begins relative to byte offset 0 of the volume.
+        // NTFS: 0. FAT32/exFAT: after boot sectors, reserved sectors, and FAT tables.
+        ULONGLONG fileAreaOffsetBytes = 0;
+        RETRIEVAL_POINTER_BASE rpb = {};
+        DWORD br = 0;
+        BOOL hasRpb = DeviceIoControl(
+            hVol,
+            FSCTL_GET_RETRIEVAL_POINTER_BASE,
+            nullptr, 0,
+            &rpb, sizeof(rpb),
+            &br,
+            nullptr
+        );
+        if (hasRpb && br >= sizeof(rpb) && rpb.FileAreaOffset.QuadPart >= 0)
+        {
+            fileAreaOffsetBytes = (ULONGLONG)rpb.FileAreaOffset.QuadPart * bytesPerSector;
+        }
+        else if (!isNtfs)
+        {
+            // Cannot determine FAT/exFAT cluster heap base safely; fall back to zero-skipping scan.
+            return false;
+        }
+
+        std::vector<BYTE> buffer(kBitmapChunkBytes);
+        STARTING_LCN_INPUT_BUFFER input = {};
+        input.StartingLcn.QuadPart = 0;
+
+        ULONGLONG runStartByte = 0;
+        ULONGLONG runLenBytes = 0;
+        bool inRun = false;
+        bool gotAnyBitmap = false;
+
+        for (;;)
+        {
+            br = 0;
+            BOOL ok = DeviceIoControl(
+                hVol,
+                FSCTL_GET_VOLUME_BITMAP,
+                &input, sizeof(input),
+                buffer.data(), (DWORD)buffer.size(),
+                &br,
+                nullptr
+            );
+            DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+            if (!ok && err != ERROR_MORE_DATA)
+            {
+                if (!gotAnyBitmap)
+                    return false;
+                break;
+            }
+
+            if (br < offsetof(VOLUME_BITMAP_BUFFER, Buffer))
+                return false;
+
+            auto* bmp = reinterpret_cast<const VOLUME_BITMAP_BUFFER*>(buffer.data());
+            if (bmp->StartingLcn.QuadPart < 0 || bmp->BitmapSize.QuadPart < 0)
+                break;
+
+            ULONGLONG startLcn = (ULONGLONG)bmp->StartingLcn.QuadPart;
+            ULONGLONG totalRemaining = (ULONGLONG)bmp->BitmapSize.QuadPart;
+            ULONGLONG availBytes = (ULONGLONG)(br - offsetof(VOLUME_BITMAP_BUFFER, Buffer));
+            ULONGLONG availBits = availBytes * 8ULL;
+            ULONGLONG bitsToRead = (totalRemaining < availBits) ? totalRemaining : availBits;
+            if (bitsToRead == 0)
+                break;
+
+            gotAnyBitmap = true;
+
+            for (ULONGLONG bitIdx = 0; bitIdx < bitsToRead; bitIdx++)
+            {
+                bool allocated = (bmp->Buffer[bitIdx >> 3] & (1U << (bitIdx & 7))) != 0;
+                if (allocated)
+                {
+                    ULONGLONG lcn = startLcn + bitIdx;
+                    ULONGLONG byteOffset = fileAreaOffsetBytes + (lcn * bytesPerCluster);
+                    ULONGLONG byteEnd = byteOffset + bytesPerCluster;
+
+                    if (outTailClusterAllocated && tailCheckEnd > tailCheckStart)
+                    {
+                        if (byteOffset < tailCheckEnd && byteEnd > tailCheckStart)
+                            *outTailClusterAllocated = true;
+                    }
+
+                    if (!inRun)
+                    {
+                        inRun = true;
+                        runStartByte = byteOffset;
+                        runLenBytes = bytesPerCluster;
+                    }
+                    else if (runStartByte + runLenBytes == byteOffset)
+                    {
+                        runLenBytes += bytesPerCluster;
+                    }
+                    else
+                    {
+                        outExtents.push_back({ runStartByte, runLenBytes });
+                        runStartByte = byteOffset;
+                        runLenBytes = bytesPerCluster;
+                    }
+                }
+                else if (inRun)
+                {
+                    outExtents.push_back({ runStartByte, runLenBytes });
+                    inRun = false;
+                }
+            }
+
+            if (ok || err != ERROR_MORE_DATA || bitsToRead >= totalRemaining)
+                break;
+
+            LONGLONG nextLcn = bmp->StartingLcn.QuadPart + (LONGLONG)bitsToRead;
+            if (nextLcn <= input.StartingLcn.QuadPart)
+                break;
+            input.StartingLcn.QuadPart = nextLcn;
+        }
+
+        if (inRun)
+        {
+            outExtents.push_back({ runStartByte, runLenBytes });
+        }
+
+        if (!gotAnyBitmap)
+            return false;
+
+        // Always include filesystem boot sector / header / FAT tables region
+        if (fileAreaOffsetBytes > 0)
+            outExtents.push_back({ 0, fileAreaOffsetBytes });
+        else
+            outExtents.push_back({ 0, (kMetadataHeadBytes < limitLength) ? kMetadataHeadBytes : limitLength });
+
+        // Explicitly include NTFS backup boot sector (which sits beyond TotalClusters * BytesPerCluster)
+        if (isNtfs && ntfsBackupBootEnd > ntfsBackupBootStart)
+        {
+            ULONGLONG tailStart = (ntfsDataEndBytes > 0 && ntfsDataEndBytes < ntfsBackupBootStart)
+                ? ntfsDataEndBytes
+                : ntfsBackupBootStart;
+            outExtents.push_back({ tailStart, ntfsBackupBootEnd - tailStart });
+        }
+
+        CoalesceAndClampExtents(outExtents, limitLength);
+        outUsedBitmap = true;
         return true;
     }
 
-    static bool EnsureParentDirectories(const std::wstring& filePath)
+    // Reserves the trailing 8KB (primary + backup SentryOne headers) BEFORE
+    // SentryDrv writes to the tail of the physical volume.
+    // On NTFS, verifies/shrinks via FSCTL_GET_NTFS_VOLUME_DATA + FSCTL_SHRINK_VOLUME
+    // so NTFS's backup boot sector at (NumberSectors * BytesPerSector) sits strictly
+    // below targetUsable and can NEVER collide with SentryOne's tail headers.
+    static bool ReserveTailSpaceOnFilesystem(
+        const SENTRYONE_VOLUME_INFO& vol,
+        const std::wstring& mountRoot,
+        bool hasMount,
+        const std::wstring& fsName,
+        ULONGLONG& outPhysicalLength,
+        ULONGLONG& outTargetUsable,
+        DWORD& outError,
+        std::string& outMsg)
     {
-        size_t pos = filePath.find_last_of(L"\\/");
-        if (pos == std::wstring::npos) return true;
-
-        std::wstring dir = filePath.substr(0, pos);
-        int res = SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
-        return res == ERROR_SUCCESS || res == ERROR_ALREADY_EXISTS || res == ERROR_FILE_EXISTS;
-    }
-
-    static void RemoveDirectoryTree(const std::wstring& dirPath)
-    {
-        std::wstring pattern = dirPath;
-        if (!pattern.empty() && pattern.back() != L'\\') pattern += L'\\';
-        pattern += L"*";
-
-        WIN32_FIND_DATAW fd = {};
-        HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
-        if (hFind != INVALID_HANDLE_VALUE)
-        {
-            do
-            {
-                if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0)
-                    continue;
-
-                std::wstring full = dirPath;
-                if (!full.empty() && full.back() != L'\\') full += L'\\';
-                full += fd.cFileName;
-
-                SetFileAttributesW(full.c_str(), FILE_ATTRIBUTE_NORMAL);
-                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-                    RemoveDirectoryTree(full);
-                else
-                    DeleteFileW(full.c_str());
-            } while (FindNextFileW(hFind, &fd));
-            FindClose(hFind);
-        }
-        RemoveDirectoryW(dirPath.c_str());
-    }
-
-    static bool CopyFileWithProgress(
-        const std::wstring& srcPath,
-        const std::wstring& dstPath,
-        ULONGLONG& bytesDone,
-        ULONGLONG totalBytes,
-        LPCWSTR phaseLabel,
-        const std::wstring& displayRelPath,
-        ProgressDialogGuard& dlg,
-        bool& outCancelled,
-        DWORD& outError)
-    {
-        outCancelled = false;
+        outPhysicalLength = 0;
+        outTargetUsable = 0;
         outError = ERROR_SUCCESS;
+        outMsg.clear();
 
-        if (!EnsureParentDirectories(dstPath))
+        if (!SentryClient::GetVolumeSizeBytes(vol, outPhysicalLength, &outError))
         {
-            outError = GetLastError();
+            outMsg = "Failed to query volume length: " + SentryClient::FormatWin32Error(outError);
+            return false;
+        }
+        if (outPhysicalLength < kMinVolumeSize)
+        {
+            outError = ERROR_INVALID_PARAMETER;
+            outMsg = "Volume is too small to protect with SentryOne.";
             return false;
         }
 
-        std::wstring longSrc = ToLongPath(srcPath);
-        std::wstring longDst = ToLongPath(dstPath);
+        ULONGLONG tailBase = outPhysicalLength & ~(kHeaderSize - 1ULL);
+        outTargetUsable = tailBase - kReservedTail;
 
-        HANDLE hSrc = CreateFileW(
-            longSrc.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-            nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr
-        );
-        if (hSrc == INVALID_HANDLE_VALUE)
+        if (!hasMount)
+            return true;
+
+        // RAW / unformatted volume: nothing to shrink, safe to place tail headers directly.
+        if (fsName.empty())
+            return true;
+
+        std::wstring volPath = SentryClient::BuildVolumeWin32Path(vol);
+
+        if (_wcsicmp(fsName.c_str(), L"NTFS") == 0)
         {
-            outError = GetLastError();
-            return false;
-        }
-
-        DWORD srcAttrs = GetFileAttributesW(longSrc.c_str());
-        FILETIME ftCreate = {}, ftAccess = {}, ftWrite = {};
-        bool hasTimes = GetFileTime(hSrc, &ftCreate, &ftAccess, &ftWrite) != FALSE;
-
-        HANDLE hDst = CreateFileW(
-            longDst.c_str(), GENERIC_WRITE, 0,
-            nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr
-        );
-        if (hDst == INVALID_HANDLE_VALUE)
-        {
-            outError = GetLastError();
-            CloseHandle(hSrc);
-            return false;
-        }
-
-        const DWORD chunkSize = 1024 * 1024; // 1 MB chunks
-        std::vector<BYTE> buffer(chunkSize);
-
-        dlg.Update(bytesDone, totalBytes, phaseLabel, displayRelPath.c_str());
-
-        bool ok = true;
-        while (true)
-        {
-            if (dlg.Cancelled())
-            {
-                outCancelled = true;
-                ok = false;
-                break;
-            }
-
-            DWORD readBytes = 0;
-            if (!ReadFile(hSrc, buffer.data(), chunkSize, &readBytes, nullptr))
+            HANDLE hVol = CreateFileW(
+                volPath.c_str(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                nullptr,
+                OPEN_EXISTING,
+                0,
+                nullptr
+            );
+            if (hVol == INVALID_HANDLE_VALUE)
             {
                 outError = GetLastError();
-                ok = false;
-                break;
+                outMsg = "Failed to open NTFS volume to verify header space: " + SentryClient::FormatWin32Error(outError);
+                return false;
             }
-            if (readBytes == 0)
-                break;
 
-            DWORD writtenBytes = 0;
-            if (!WriteFile(hDst, buffer.data(), readBytes, &writtenBytes, nullptr))
+            NTFS_VOLUME_DATA_BUFFER ntfsData = {};
+            if (!QueryNtfsVolumeData(hVol, ntfsData) ||
+                ntfsData.BytesPerSector == 0 ||
+                ntfsData.BytesPerCluster == 0 ||
+                ntfsData.NumberSectors.QuadPart <= 0)
             {
                 outError = GetLastError();
-                ok = false;
-                break;
+                CloseHandle(hVol);
+                outMsg = "Failed to query NTFS geometry before protecting: " + SentryClient::FormatWin32Error(outError);
+                return false;
             }
-            if (writtenBytes != readBytes)
+
+            ULONGLONG bps = (ULONGLONG)ntfsData.BytesPerSector;
+            ULONGLONG clusterSize = (ULONGLONG)ntfsData.BytesPerCluster;
+            ULONGLONG ntfsEndBytes = ((ULONGLONG)ntfsData.NumberSectors.QuadPart + 1ULL) * bps;
+
+            if (ntfsEndBytes <= outTargetUsable)
             {
-                outError = ERROR_WRITE_FAULT;
-                ok = false;
-                break;
+                CloseHandle(hVol);
+                return true;
             }
 
-            bytesDone += writtenBytes;
-            dlg.Update(bytesDone, totalBytes, phaseLabel, displayRelPath.c_str());
-        }
-
-        if (ok && hasTimes)
-        {
-            SetFileTime(hDst, &ftCreate, &ftAccess, &ftWrite);
-        }
-
-        CloseHandle(hDst);
-        CloseHandle(hSrc);
-
-        if (ok && srcAttrs != INVALID_FILE_ATTRIBUTES)
-        {
-            DWORD preserveAttrs = srcAttrs & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN |
-                                              FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE);
-            if (preserveAttrs != 0)
+            // Ensure (NewNumberOfSectors + 1) * bps <= outTargetUsable by subtracting bps
+            // before flooring to a cluster boundary. That guarantees NTFS's relocated backup
+            // boot sector stays strictly below our backup header at outTargetUsable.
+            if (outTargetUsable <= bps + clusterSize)
             {
-                SetFileAttributesW(longDst.c_str(), preserveAttrs);
+                CloseHandle(hVol);
+                outError = ERROR_INVALID_PARAMETER;
+                outMsg = "NTFS volume is too small to reserve space for SentryOne headers.";
+                return false;
             }
+
+            ULONGLONG newFsBytes = ((outTargetUsable - bps) / clusterSize) * clusterSize;
+            LONGLONG newNumberOfSectors = (LONGLONG)(newFsBytes / bps);
+
+            SHRINK_VOLUME_INFORMATION shrinkReq = {};
+            shrinkReq.ShrinkRequestType = ShrinkPrepare;
+            shrinkReq.Flags = 0;
+            shrinkReq.NewNumberOfSectors = newNumberOfSectors;
+
+            DWORD br = 0;
+            if (!DeviceIoControl(hVol, FSCTL_SHRINK_VOLUME, &shrinkReq, sizeof(shrinkReq), nullptr, 0, &br, nullptr))
+            {
+                outError = GetLastError();
+                CloseHandle(hVol);
+                outMsg = "Failed to shrink NTFS to reserve space for SentryOne headers (free space or defragment tail files): " +
+                         SentryClient::FormatWin32Error(outError);
+                return false;
+            }
+
+            shrinkReq.ShrinkRequestType = ShrinkCommit;
+            shrinkReq.NewNumberOfSectors = 0;
+            if (!DeviceIoControl(hVol, FSCTL_SHRINK_VOLUME, &shrinkReq, sizeof(shrinkReq), nullptr, 0, &br, nullptr))
+            {
+                outError = GetLastError();
+                shrinkReq.ShrinkRequestType = ShrinkAbort;
+                DeviceIoControl(hVol, FSCTL_SHRINK_VOLUME, &shrinkReq, sizeof(shrinkReq), nullptr, 0, &br, nullptr);
+                CloseHandle(hVol);
+                outMsg = "Failed to commit NTFS shrink for SentryOne headers: " + SentryClient::FormatWin32Error(outError);
+                return false;
+            }
+
+            // Re-verify NTFS's final end boundary so we NEVER overwrite its backup boot sector.
+            NTFS_VOLUME_DATA_BUFFER afterData = {};
+            bool verified = QueryNtfsVolumeData(hVol, afterData) &&
+                            afterData.BytesPerSector > 0 &&
+                            afterData.NumberSectors.QuadPart > 0 &&
+                            (((ULONGLONG)afterData.NumberSectors.QuadPart + 1ULL) * (ULONGLONG)afterData.BytesPerSector <= outTargetUsable);
+            CloseHandle(hVol);
+
+            if (!verified)
+            {
+                outError = ERROR_DISK_FULL;
+                outMsg = "NTFS backup boot sector still overlaps SentryOne's reserved tail area after shrink. Protection aborted safely.";
+                return false;
+            }
+
+            return true;
         }
 
-        if (!ok)
-        {
-            SetFileAttributesW(longDst.c_str(), FILE_ATTRIBUTE_NORMAL);
-            DeleteFileW(longDst.c_str());
-        }
-        return ok;
-    }
-
-    static bool CreateStagingDir(LPCWSTR targetRoot, ULONGLONG requiredBytes, std::wstring& outStagingDir, std::string& outErr)
-    {
-        WCHAR tempDir[MAX_PATH + 1] = {};
-        if (!GetTempPathW(MAX_PATH, tempDir))
-        {
-            outErr = "Failed to determine staging temp folder.";
-            return false;
-        }
-
-        if (targetRoot && targetRoot[0] && towupper(tempDir[0]) == towupper(targetRoot[0]))
-        {
-            outErr = "Temp staging folder is on the target drive itself. Please free space on another drive or protect an empty volume.";
-            return false;
-        }
-
+        // Non-NTFS (e.g., FAT32/exFAT): backup boot sector is at the start of the volume,
+        // not the tail. Verify free space AND ensure no allocated cluster overlaps the last 8 KB.
         ULARGE_INTEGER freeBytes = {};
-        if (!GetDiskFreeSpaceExW(tempDir, &freeBytes, nullptr, nullptr))
+        ULARGE_INTEGER totalBytes = {};
+        if (!GetDiskFreeSpaceExW(mountRoot.c_str(), &freeBytes, &totalBytes, nullptr))
         {
-            outErr = "Failed to check available free space for staging.";
+            return true;
+        }
+        if (freeBytes.QuadPart < 16ULL * 1024ULL * 1024ULL)
+        {
+            outError = ERROR_DISK_FULL;
+            outMsg = "Not enough free space on this volume to safely reserve 8 KB for SentryOne headers.";
             return false;
         }
 
-        const ULONGLONG marginBytes = 16ULL * 1024ULL * 1024ULL;
-        if (requiredBytes > MAXULONGLONG - marginBytes ||
-            freeBytes.QuadPart < requiredBytes + marginBytes)
+        HANDLE hVol = CreateFileW(
+            volPath.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            0,
+            nullptr
+        );
+        if (hVol != INVALID_HANDLE_VALUE)
         {
-            outErr = "Not enough free space in the staging drive to safely back up existing files.";
-            return false;
+            std::vector<ByteExtent> tmpExtents;
+            bool usedBitmap = false;
+            bool tailAllocated = false;
+            if (QueryUsedByteExtents(
+                    hVol,
+                    mountRoot,
+                    true,
+                    fsName,
+                    outTargetUsable,
+                    tmpExtents,
+                    usedBitmap,
+                    &tailAllocated,
+                    outTargetUsable,
+                    outPhysicalLength) && tailAllocated)
+            {
+                CloseHandle(hVol);
+                outError = ERROR_DISK_FULL;
+                outMsg = "A file or metadata cluster occupies the last 8 KB of this FAT32/exFAT volume. Free or move tail data before protecting.";
+                return false;
+            }
+            CloseHandle(hVol);
         }
 
-        WCHAR subName[64];
-        wsprintfW(subName, L"SentryOne_Stage_%lu_%llu", GetCurrentProcessId(), GetTickCount64());
-        outStagingDir = tempDir;
-        if (!outStagingDir.empty() && outStagingDir.back() != L'\\') outStagingDir += L'\\';
-        outStagingDir += subName;
-
-        if (!CreateDirectoryW(outStagingDir.c_str(), nullptr))
-        {
-            outErr = "Failed to create staging folder: " + SentryClient::FormatWin32Error(GetLastError());
-            return false;
-        }
         return true;
     }
 
-    static std::string NarrowUtf8(const std::wstring& ws)
+    static std::vector<ByteExtent> SplitIntoBatches(const std::vector<ByteExtent>& extents, ULONGLONG maxBatch)
     {
-        if (ws.empty()) return {};
-        int len = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), (int)ws.size(), nullptr, 0, nullptr, nullptr);
-        std::string s(len, '\0');
-        WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), (int)ws.size(), s.data(), len, nullptr, nullptr);
-        return s;
+        std::vector<ByteExtent> batches;
+        for (const auto& e : extents)
+        {
+            ULONGLONG offset = e.Offset;
+            ULONGLONG remaining = e.Length;
+            while (remaining > 0)
+            {
+                ULONGLONG len = (remaining < maxBatch) ? remaining : maxBatch;
+                batches.push_back({ offset, len });
+                offset += len;
+                remaining -= len;
+            }
+        }
+        return batches;
     }
 
-    static VolumeMigrationResult RunMigrationWithProgress(
+    static void RollbackBatches(
+        HANDLE hCtrl,
+        ULONG volumeId,
+        const std::vector<ByteExtent>& doneBatches,
+        bool originalEncrypt,
+        ProgressDialogGuard& dlg)
+    {
+        if (doneBatches.empty())
+            return;
+
+        dlg.ResetTimer();
+        dlg.UpdateLines(
+            L"Cancelling - restoring original drive state...",
+            L"Please wait and do not disconnect this drive."
+        );
+
+        ULONGLONG total = 0;
+        for (const auto& b : doneBatches) total += b.Length;
+        ULONGLONG restored = 0;
+        dlg.SetProgress(0, total);
+
+        for (size_t i = doneBatches.size(); i > 0; i--)
+        {
+            const auto& b = doneBatches[i - 1];
+            SENTRYONE_TRANSFORM_RANGE_RESPONSE rr = {};
+            SentryClient::TransformSessionRange(hCtrl, volumeId, b.Offset, b.Length, !originalEncrypt, rr, nullptr);
+            restored += b.Length;
+            dlg.SetProgress(restored, total);
+        }
+    }
+
+    static VolumeMigrationResult RunInPlaceTransform(
         HWND hwndParent,
         const SENTRYONE_VOLUME_INFO& vol,
         bool isProtect,
         const char* passphraseUtf8,
-        size_t passphraseLen)
+        size_t passphraseLen,
+        bool encryptAllNonZero)
     {
         VolumeMigrationResult result;
         if (isProtect && SentryClient::IsSystemDrive(vol.MountPoint))
@@ -430,185 +708,300 @@ namespace SentryProgress
 
         std::wstring mountRoot;
         bool hasMount = NormalizeMountRoot(vol.MountPoint, mountRoot);
+        std::wstring driveDisplay = FormatDriveDisplay(vol, mountRoot, hasMount);
 
-        std::wstring title = isProtect ? L"SentryOne — Protecting Drive " : L"SentryOne — Removing Protection from ";
-        title += hasMount ? mountRoot : vol.DeviceName;
-
-        std::wstring phase1Label = isProtect ? L"Backing up existing files before encryption..." : L"Decrypting and staging existing files...";
-        std::wstring phase2Label = isProtect ? L"Encrypting files with AES-256-XTS..." : L"Restoring plaintext files...";
-
-        ProgressDialogGuard dlg;
-        dlg.Start(hwndParent, title.c_str(), L"Preparing volume...");
-
-        std::vector<FileEntry> files;
-        std::vector<std::wstring> dirs;
-        ULONGLONG totalBytes = 0;
-
+        std::wstring label;
+        std::wstring fsName;
         if (hasMount)
         {
-            bool scanCancelled = false;
-            DWORD scanErr = ERROR_SUCCESS;
-            if (!CollectFilesRecursive(mountRoot, L"", files, dirs, totalBytes, dlg, scanCancelled, scanErr))
+            SentryClient::GetVolumeLabelAndFs(mountRoot.c_str(), label, fsName);
+        }
+
+        std::wstring title = isProtect
+            ? (L"SentryOne - Protecting " + driveDisplay)
+            : (L"SentryOne - Decrypting " + driveDisplay);
+        std::wstring cancelMsg = isProtect
+            ? L"Cancelling encryption and restoring the drive safely..."
+            : L"Cancelling decryption and restoring the drive safely...";
+        std::wstring subtitle = fsName.empty() ? driveDisplay : (driveDisplay + L" (" + fsName + L")");
+
+        ProgressDialogGuard dlg;
+        dlg.Start(
+            hwndParent,
+            title.c_str(),
+            isProtect ? L"Checking volume layout and reserved header space..." : L"Checking volume layout...",
+            subtitle.c_str(),
+            cancelMsg.c_str()
+        );
+
+        // 1. On Protect, reserve & verify the dual tail header area [targetUsable, physicalLength)
+        //    so NTFS's backup boot sector or FAT32/exFAT clusters are never overwritten.
+        ULONGLONG physicalLength = 0;
+        ULONGLONG targetUsable = 0;
+        if (isProtect)
+        {
+            DWORD shrinkErr = ERROR_SUCCESS;
+            std::string shrinkMsg;
+            if (!ReserveTailSpaceOnFilesystem(vol, mountRoot, hasMount, fsName, physicalLength, targetUsable, shrinkErr, shrinkMsg))
             {
-                result.Cancelled = scanCancelled;
-                result.ErrorCode = scanErr;
-                result.Message = scanCancelled
-                    ? "Operation cancelled before modifying the volume."
-                    : ("Failed while scanning volume files (no files were modified): " + SentryClient::FormatWin32Error(scanErr));
+                result.ErrorCode = shrinkErr;
+                result.Message = shrinkMsg;
+                return result;
+            }
+        }
+        else
+        {
+            DWORD sizeErr = ERROR_SUCCESS;
+            if (!SentryClient::GetVolumeSizeBytes(vol, targetUsable, &sizeErr))
+            {
+                result.ErrorCode = sizeErr;
+                result.Message = "Failed to query volume length: " + SentryClient::FormatWin32Error(sizeErr);
                 return result;
             }
         }
 
-        // Total progress spans both copy-out and copy-back phases
-        ULONGLONG totalWork = totalBytes > 0 ? totalBytes * 2 : 1;
-        ULONGLONG bytesDone = 0;
-        std::wstring stagingDir;
-
-        if (!files.empty())
+        if (dlg.HasUserCancelled())
         {
-            std::string stageErr;
-            if (!CreateStagingDir(mountRoot.c_str(), totalBytes, stagingDir, stageErr))
-            {
-                result.ErrorCode = ERROR_DISK_FULL;
-                result.Message = stageErr;
-                return result;
-            }
-
-            // Phase 1: Copy files off volume before switching header state
-            for (const auto& f : files)
-            {
-                std::wstring src = mountRoot + f.RelativePath;
-                std::wstring dst = stagingDir + L"\\" + f.RelativePath;
-                bool cancelled = false;
-                DWORD copyErr = ERROR_SUCCESS;
-
-                if (!CopyFileWithProgress(src, dst, bytesDone, totalWork, phase1Label.c_str(), f.RelativePath, dlg, cancelled, copyErr))
-                {
-                    RemoveDirectoryTree(stagingDir);
-                    result.Cancelled = cancelled;
-                    result.ErrorCode = copyErr;
-                    result.Message = cancelled
-                        ? "Operation cancelled safely — no files were modified."
-                        : ("Failed while staging files: " + SentryClient::FormatWin32Error(copyErr));
-                    return result;
-                }
-            }
-        }
-
-        if (dlg.Cancelled())
-        {
-            if (!stagingDir.empty()) RemoveDirectoryTree(stagingDir);
             result.Cancelled = true;
-            result.Message = "Operation cancelled safely — no files were modified.";
+            result.Message = isProtect ? "Protection cancelled before any changes were made."
+                                       : "Decryption cancelled before any changes were made.";
             return result;
         }
 
-        // Switch driver protection state under an exclusive volume lock + dismount
-        dlg.Update(bytesDone, totalWork,
-            isProtect ? L"Writing encrypted volume header..." : L"Removing volume encryption header...",
-            vol.DeviceName);
+        // 2. Acquire exclusive volume lock FIRST (while mounted) so we can snapshot the exact
+        //    allocation bitmap with zero race conditions before dismounting.
+        bool useBitmap = (!isProtect || !encryptAllNonZero);
+        dlg.UpdateLines(
+            useBitmap ? L"Locking volume and detecting used space..." : L"Locking volume for protection scan...",
+            subtitle.c_str()
+        );
 
         HANDLE hLockedVol = INVALID_HANDLE_VALUE;
-        DWORD dismountErr = ERROR_SUCCESS;
-        if (!SentryClient::LockAndDismountVolume(vol, &hLockedVol, &dismountErr))
+        DWORD lockErr = ERROR_SUCCESS;
+        if (!SentryClient::LockVolumeHandle(vol, &hLockedVol, &lockErr))
         {
-            if (!stagingDir.empty()) RemoveDirectoryTree(stagingDir);
-            result.ErrorCode = dismountErr;
-            result.Message = "Could not lock and dismount the volume (close open apps/Explorer windows on this drive and retry): " +
-                             SentryClient::FormatWin32Error(dismountErr);
+            result.ErrorCode = lockErr;
+            result.Message = "Could not lock the volume (close open apps or Explorer windows on this drive and retry): " +
+                             SentryClient::FormatWin32Error(lockErr);
             return result;
         }
 
-        DWORD opErr = ERROR_SUCCESS;
-        bool opOk = isProtect
-            ? SentryClient::ProtectVolume(vol.VolumeId, passphraseUtf8, passphraseLen, &opErr)
-            : SentryClient::UnprotectVolume(vol.VolumeId, &opErr);
+        std::vector<ByteExtent> extents;
+        bool usedBitmap = false;
+        if (useBitmap && hasMount && !fsName.empty())
+        {
+            QueryUsedByteExtents(
+                hLockedVol,
+                mountRoot,
+                hasMount,
+                fsName,
+                targetUsable,
+                extents,
+                usedBitmap
+            );
+        }
 
-        if (hLockedVol != INVALID_HANDLE_VALUE)
+        DWORD dismountErr = ERROR_SUCCESS;
+        if (!SentryClient::DismountVolumeHandle(hLockedVol, &dismountErr))
         {
             DWORD br = 0;
-            DeviceIoControl(hLockedVol, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &br, nullptr);
             DeviceIoControl(hLockedVol, FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, &br, nullptr);
             CloseHandle(hLockedVol);
-        }
-
-        if (!opOk)
-        {
-            if (!stagingDir.empty()) RemoveDirectoryTree(stagingDir);
-            result.ErrorCode = opErr;
-            result.Message = (isProtect ? "Failed to protect volume: " : "Failed to unprotect volume: ") +
-                             SentryClient::FormatWin32Error(opErr);
+            result.ErrorCode = dismountErr;
+            result.Message = "Could not dismount the volume: " + SentryClient::FormatWin32Error(dismountErr);
             return result;
         }
 
-        SentryClient::NotifyShellDriveChanged(vol.MountPoint);
+        auto releaseVolumeHandle = [&]() {
+            if (hLockedVol != INVALID_HANDLE_VALUE)
+            {
+                DWORD br = 0;
+                DeviceIoControl(hLockedVol, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &br, nullptr);
+                DeviceIoControl(hLockedVol, FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, &br, nullptr);
+                CloseHandle(hLockedVol);
+                hLockedVol = INVALID_HANDLE_VALUE;
+            }
+        };
 
-        // Phase 2: Write directories and files back if the mounted filesystem is writable
-        if (!files.empty() || !dirs.empty())
+        // 3. Open control device handle and start an exclusive kernel transform session.
+        HANDLE hCtrl = SentryClient::OpenControlDevice(GENERIC_READ | GENERIC_WRITE);
+        if (hCtrl == INVALID_HANDLE_VALUE)
         {
-            DWORD attrs = GetFileAttributesW(mountRoot.c_str());
-            if (attrs == INVALID_FILE_ATTRIBUTES)
-            {
-                if (!files.empty())
-                {
-                    // Keep backup safe — raw volume header offset shifted by 4KB so filesystem needs reformatting
-                    result.Success = true;
-                    result.BackupPreserved = true;
-                    result.BackupPath = stagingDir;
-                    result.FilesProcessed = files.size();
-                    result.BytesProcessed = totalBytes;
-                    result.Message = (isProtect
-                        ? "Volume header enabled (AES-256-XTS). Next steps: (1) Format the drive in Windows, (2) Copy your backed-up files from: "
-                        : "Protection removed. If Windows prompts to format, format the drive and copy your backed-up files from: ")
-                        + NarrowUtf8(stagingDir);
-                    return result;
-                }
-                result.Success = true;
-                result.Message = isProtect
-                    ? "Volume header enabled (AES-256-XTS). Format the drive in Windows before storing files."
-                    : "Protection removed. Format the drive in Windows if prompted.";
-                return result;
-            }
-
-            for (const auto& d : dirs)
-            {
-                std::wstring dstDir = mountRoot + d;
-                SHCreateDirectoryExW(nullptr, dstDir.c_str(), nullptr);
-            }
-
-            for (const auto& f : files)
-            {
-                std::wstring src = stagingDir + L"\\" + f.RelativePath;
-                std::wstring dst = mountRoot + f.RelativePath;
-                bool cancelled = false;
-                DWORD copyErr = ERROR_SUCCESS;
-
-                if (!CopyFileWithProgress(src, dst, bytesDone, totalWork, phase2Label.c_str(), f.RelativePath, dlg, cancelled, copyErr))
-                {
-                    result.Success = false;
-                    result.Cancelled = cancelled;
-                    result.BackupPreserved = true;
-                    result.BackupPath = stagingDir;
-                    result.ErrorCode = copyErr;
-                    result.Message = "Restore interrupted. Your backup was preserved at: " + NarrowUtf8(stagingDir);
-                    return result;
-                }
-                result.FilesProcessed++;
-                result.BytesProcessed += f.Size;
-            }
-
-            RemoveDirectoryTree(stagingDir);
+            DWORD openErr = GetLastError();
+            releaseVolumeHandle();
+            result.ErrorCode = openErr;
+            result.Message = "Failed to open SentryDrv control device: " + SentryClient::FormatWin32Error(openErr);
+            return result;
         }
 
-        dlg.Update(totalWork, totalWork,
-            isProtect ? L"Drive is now protected with AES-256-XTS." : L"Drive protection removed.",
-            L"Complete");
+        SENTRYONE_TRANSFORM_BEGIN_RESPONSE beginInfo = {};
+        DWORD beginErr = ERROR_SUCCESS;
+        if (!SentryClient::BeginTransformSession(
+                hCtrl,
+                vol.VolumeId,
+                isProtect,
+                passphraseUtf8,
+                passphraseLen,
+                beginInfo,
+                &beginErr))
+        {
+            CloseHandle(hCtrl);
+            releaseVolumeHandle();
+            result.ErrorCode = beginErr;
+            result.Message = (isProtect ? "Failed to start protection session: "
+                                        : "Failed to start decryption session: ") +
+                             SentryClient::FormatWin32Error(beginErr);
+            return result;
+        }
+
+        // Clamp extents strictly to the kernel-reported UsableLength.
+        if (!usedBitmap)
+        {
+            // RAW or unsupported bitmap filesystem: scan UsableLength in batches;
+            // kernel SkipZeroSectors still leaves all-zero sectors completely untouched.
+            extents.clear();
+            extents.push_back({ 0, beginInfo.UsableLength });
+        }
+        else
+        {
+            CoalesceAndClampExtents(extents, beginInfo.UsableLength);
+        }
+
+        std::vector<ByteExtent> batches = SplitIntoBatches(extents, kRangeBatchSize);
+        ULONGLONG totalBytes = 0;
+        for (const auto& b : batches) totalBytes += b.Length;
+
+        std::vector<ByteExtent> doneBatches;
+        doneBatches.reserve(batches.size());
+
+        ULONGLONG processedBytes = 0;
+        ULONGLONG writtenBytes = 0;
+        bool cancelled = false;
+        bool failed = false;
+        DWORD opErr = ERROR_SUCCESS;
+
+        dlg.ResetTimer();
+        dlg.SetProgress(0, totalBytes > 0 ? totalBytes : 1);
+
+        for (size_t i = 0; i < batches.size(); i++)
+        {
+            if (dlg.HasUserCancelled())
+            {
+                cancelled = true;
+                break;
+            }
+
+            const auto& b = batches[i];
+            SENTRYONE_TRANSFORM_RANGE_RESPONSE rr = {};
+            if (!SentryClient::TransformSessionRange(
+                    hCtrl,
+                    vol.VolumeId,
+                    b.Offset,
+                    b.Length,
+                    isProtect,
+                    rr,
+                    &opErr))
+            {
+                // Kernel TransformRangeInPlace rolls back any partial prefix inside the failing batch.
+                failed = true;
+                break;
+            }
+
+            // Only record batches that actually wrote ciphertext/plaintext so
+            // cancelling or rolling back skips untouched zero regions immediately.
+            if (rr.BytesWritten > 0)
+                doneBatches.push_back(b);
+            processedBytes += b.Length;
+            writtenBytes += rr.BytesWritten;
+
+            std::wstring line1;
+            std::wstring line2;
+            if (isProtect && encryptAllNonZero)
+            {
+                line1 = L"Encrypting all non-zero data with AES-256-XTS";
+                line2 = FormatBytesW(processedBytes) + L" of " + FormatBytesW(totalBytes) +
+                        L" scanned  (" + FormatBytesW(writtenBytes) + L" encrypted)";
+            }
+            else if (isProtect)
+            {
+                line1 = L"Encrypting used data with AES-256-XTS";
+                line2 = FormatBytesW(processedBytes) + L" of " + FormatBytesW(totalBytes) +
+                        (usedBitmap ? L"  (empty areas skipped)" : L"  (zero sectors left untouched)");
+            }
+            else
+            {
+                line1 = L"Decrypting used data with AES-256-XTS";
+                line2 = FormatBytesW(processedBytes) + L" of " + FormatBytesW(totalBytes) +
+                        (usedBitmap ? L"  (empty areas skipped)" : L"  (zero sectors left untouched)");
+            }
+            dlg.UpdateLines(line1.c_str(), line2.c_str());
+            dlg.SetProgress(processedBytes, totalBytes > 0 ? totalBytes : 1);
+        }
+
+        if (cancelled || failed)
+        {
+            RollbackBatches(hCtrl, vol.VolumeId, doneBatches, isProtect, dlg);
+            SentryClient::EndTransformSession(hCtrl, vol.VolumeId, false, nullptr);
+            CloseHandle(hCtrl);
+            releaseVolumeHandle();
+
+            if (cancelled)
+            {
+                result.Cancelled = true;
+                result.Message = isProtect
+                    ? "Protection cancelled. Volume restored cleanly to its unprotected state."
+                    : "Decryption cancelled. Volume restored cleanly to its protected state.";
+            }
+            else
+            {
+                result.ErrorCode = opErr;
+                result.Message = (isProtect ? "Failed to protect volume (rolled back safely): "
+                                            : "Failed to unprotect volume (rolled back safely): ") +
+                                 SentryClient::FormatWin32Error(opErr);
+            }
+            return result;
+        }
+
+        // 4. Commit: write dual checksummed tail headers (Protect) or wipe them (Unprotect).
+        dlg.UpdateLines(
+            isProtect ? L"Writing SentryOne protection headers..." : L"Removing SentryOne protection headers...",
+            driveDisplay.c_str()
+        );
+        dlg.SetProgress(1, 1);
+
+        DWORD commitErr = ERROR_SUCCESS;
+        if (!SentryClient::EndTransformSession(hCtrl, vol.VolumeId, true, &commitErr))
+        {
+            RollbackBatches(hCtrl, vol.VolumeId, doneBatches, isProtect, dlg);
+            SentryClient::EndTransformSession(hCtrl, vol.VolumeId, false, nullptr);
+            CloseHandle(hCtrl);
+            releaseVolumeHandle();
+
+            result.ErrorCode = commitErr;
+            result.Message = (isProtect ? "Failed to write protection headers (rolled back safely): "
+                                        : "Failed to remove protection headers (rolled back safely): ") +
+                             SentryClient::FormatWin32Error(commitErr);
+            return result;
+        }
+
+        CloseHandle(hCtrl);
+        releaseVolumeHandle();
+
         SentryClient::NotifyShellDriveChanged(vol.MountPoint);
 
+        std::wstring doneLine1 = isProtect
+            ? (driveDisplay + L" is now protected with AES-256-XTS.")
+            : (L"Protection removed from " + driveDisplay + L".");
+        std::wstring doneLine2 = FormatBytesW(writtenBytes) + L" transformed (zero sectors left untouched).";
+        dlg.UpdateLines(doneLine1.c_str(), doneLine2.c_str());
+
         result.Success = true;
+        result.BytesProcessed = writtenBytes;
         result.Message = isProtect
-            ? "Volume is now protected and encrypted with AES-256-XTS."
-            : "Volume protection has been removed.";
+            ? (encryptAllNonZero
+                ? "Volume protected. All non-zero data (including quick-format remnants) encrypted; zero space left untouched."
+                : "Volume protected. Used data encrypted; empty areas left untouched.")
+            : "Volume decrypted and tail headers removed. Empty areas were left untouched and files remain intact.";
         return result;
     }
 
@@ -616,15 +1009,16 @@ namespace SentryProgress
         HWND hwndParent,
         const SENTRYONE_VOLUME_INFO& vol,
         const char* passphraseUtf8,
-        size_t passphraseLen)
+        size_t passphraseLen,
+        bool encryptAllNonZero)
     {
-        return RunMigrationWithProgress(hwndParent, vol, true, passphraseUtf8, passphraseLen);
+        return RunInPlaceTransform(hwndParent, vol, true, passphraseUtf8, passphraseLen, encryptAllNonZero);
     }
 
     VolumeMigrationResult UnprotectVolumeWithProgress(
         HWND hwndParent,
         const SENTRYONE_VOLUME_INFO& vol)
     {
-        return RunMigrationWithProgress(hwndParent, vol, false, nullptr, 0);
+        return RunInPlaceTransform(hwndParent, vol, false, nullptr, 0, false);
     }
 }

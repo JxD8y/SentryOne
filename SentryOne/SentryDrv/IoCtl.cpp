@@ -278,8 +278,19 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                 UCHAR xtsKey[SENTRYONE_XTS_KEY_SIZE];
                 UCHAR verifier[SENTRYONE_KEY_VERIFIER_SIZE];
                 PSENTRYONE_CRYPTO_KEY newKeyCtx = NULL;
+                ULONGLONG physicalLength = 0;
+                ULONGLONG usableLength = 0;
+                ULONGLONG backupOffset = 0;
+                ULONGLONG primaryOffset = 0;
 
-                status = GenerateRandomBytes(salt, sizeof(salt));
+                status = SyncQueryLowerVolumeLength(v->LowerDeviceObject, &physicalLength);
+                if (NT_SUCCESS(status) && physicalLength < SENTRYONE_MIN_VOLUME_SIZE) {
+                    status = STATUS_INVALID_DEVICE_STATE;
+                }
+                if (NT_SUCCESS(status)) {
+                    ComputeTailLayout(physicalLength, &usableLength, &backupOffset, &primaryOffset);
+                    status = GenerateRandomBytes(salt, sizeof(salt));
+                }
                 if (NT_SUCCESS(status)) {
                     status = DeriveVolumeKeyAndVerifier(
                         passphrase, passphraseLen,
@@ -289,21 +300,48 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                     );
                 }
                 if (NT_SUCCESS(status)) {
-                    status = CreateCryptoKeyContext(v->SelfDeviceObject, xtsKey, &newKeyCtx);
+                    status = CreateCryptoKeyContext(v->SelfDeviceObject, xtsKey, TRUE, &newKeyCtx);
                 }
                 if (NT_SUCCESS(status)) {
-                    // Write persistent 4KB header with salt + verifier at PASSIVE_LEVEL
-                    status = WriteOnDiskHeader(v, TRUE, SENTRYONE_PBKDF2_ITERATIONS, salt, verifier);
+                    // Encrypt existing non-zero sectors [0, usableLength) in-place (zero offset shift).
+                    // If any chunk fails, roll back [0, transformed) so the filesystem is never left half-encrypted.
+                    ULONGLONG transformed = 0;
+                    status = TransformVolumeInPlace(v, newKeyCtx, usableLength, TRUE, TRUE, &transformed);
+                    if (!NT_SUCCESS(status) && transformed > 0) {
+                        ULONGLONG rolledBack = 0;
+                        TransformVolumeInPlace(v, newKeyCtx, transformed, FALSE, TRUE, &rolledBack);
+                    }
+                }
+                if (NT_SUCCESS(status)) {
+                    // Write dual checksummed tail headers (backup then primary) only after full encryption succeeds
+                    status = WriteOnDiskHeader(
+                        v,
+                        TRUE,
+                        physicalLength,
+                        usableLength,
+                        SENTRYONE_HDR_FLAG_ENCRYPTED | SENTRYONE_HDR_FLAG_SPARSE,
+                        SENTRYONE_PBKDF2_ITERATIONS,
+                        salt,
+                        verifier
+                    );
+                    if (!NT_SUCCESS(status)) {
+                        // Roll back encryption if header persistence failed
+                        ULONGLONG rolledBack = 0;
+                        TransformVolumeInPlace(v, newKeyCtx, usableLength, FALSE, TRUE, &rolledBack);
+                    }
                 }
 
                 KeAcquireSpinLock(&v->StateLock, &oldIrql);
                 if (NT_SUCCESS(status)) {
                     v->CryptoKey = newKeyCtx;
                     newKeyCtx = NULL;
+                    v->PhysicalLength = physicalLength;
+                    v->UsableLength = usableLength;
                     v->KdfIterations = SENTRYONE_PBKDF2_ITERATIONS;
                     RtlCopyMemory(v->KeySalt, salt, SENTRYONE_SALT_SIZE);
                     RtlCopyMemory(v->KeyVerifier, verifier, SENTRYONE_KEY_VERIFIER_SIZE);
                     v->HasKey = TRUE;
+                    v->SparseMode = TRUE;
                     v->HeaderProbed = TRUE;
                     v->State = SentryOneStateProtectedUnlocked;
                 }
@@ -350,6 +388,7 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 
         if (NT_SUCCESS(status)) {
             ULONG iterations = 0;
+            BOOLEAN sparseMode = FALSE;
             UCHAR salt[SENTRYONE_SALT_SIZE];
             UCHAR expectedVerifier[SENTRYONE_KEY_VERIFIER_SIZE];
             BOOLEAN transitionStarted = FALSE;
@@ -364,6 +403,7 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
             }
             else {
                 iterations = v->KdfIterations;
+                sparseMode = v->SparseMode;
                 RtlCopyMemory(salt, v->KeySalt, SENTRYONE_SALT_SIZE);
                 RtlCopyMemory(expectedVerifier, v->KeyVerifier, SENTRYONE_KEY_VERIFIER_SIZE);
                 v->TransitionInProgress = TRUE;
@@ -386,7 +426,7 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                     status = STATUS_WRONG_PASSWORD;
                 }
                 if (NT_SUCCESS(status)) {
-                    status = CreateCryptoKeyContext(v->SelfDeviceObject, xtsKey, &newKeyCtx);
+                    status = CreateCryptoKeyContext(v->SelfDeviceObject, xtsKey, sparseMode, &newKeyCtx);
                 }
 
                 KeAcquireSpinLock(&v->StateLock, &oldIrql);
@@ -466,8 +506,11 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 
         KIRQL oldIrql;
         BOOLEAN transitionStarted = FALSE;
+        PSENTRYONE_CRYPTO_KEY activeKey = NULL;
+        ULONGLONG physicalLength = 0;
+        ULONGLONG usableLength = 0;
 
-        // Validate state and claim exclusive transition ownership BEFORE wiping disk header
+        // Validate state and claim exclusive transition ownership BEFORE decrypting volume
         KeAcquireSpinLock(&v->StateLock, &oldIrql);
         if (v->State != SentryOneStateProtectedUnlocked) {
             status = STATUS_INVALID_DEVICE_STATE;
@@ -475,15 +518,53 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
         else if (v->TransitionInProgress) {
             status = STATUS_DEVICE_BUSY;
         }
+        else if (v->CryptoKey == NULL || !v->HasKey) {
+            status = STATUS_ACCESS_DENIED;
+        }
         else {
             v->TransitionInProgress = TRUE;
+            activeKey = v->CryptoKey;
+            ReferenceCryptoKey(activeKey);
+            physicalLength = v->PhysicalLength;
+            usableLength = v->UsableLength;
             transitionStarted = TRUE;
         }
         KeReleaseSpinLock(&v->StateLock, oldIrql);
 
         if (transitionStarted) {
-            // Wipe the on-disk header at PASSIVE_LEVEL
-            status = WriteOnDiskHeader(v, FALSE, 0, NULL, NULL);
+            if (physicalLength < SENTRYONE_MIN_VOLUME_SIZE) {
+                status = SyncQueryLowerVolumeLength(v->LowerDeviceObject, &physicalLength);
+            }
+            else {
+                status = STATUS_SUCCESS;
+            }
+
+            if (NT_SUCCESS(status) && usableLength == 0) {
+                ULONGLONG backupOffset = 0;
+                ULONGLONG primaryOffset = 0;
+                ComputeTailLayout(physicalLength, &usableLength, &backupOffset, &primaryOffset);
+            }
+
+            // Decrypt [0, usableLength) in-place first; roll back to ciphertext on failure
+            if (NT_SUCCESS(status)) {
+                ULONGLONG transformed = 0;
+                status = TransformVolumeInPlace(v, activeKey, usableLength, FALSE, activeKey->SparseMode, &transformed);
+                if (!NT_SUCCESS(status) && transformed > 0) {
+                    ULONGLONG rolledBack = 0;
+                    TransformVolumeInPlace(v, activeKey, transformed, TRUE, activeKey->SparseMode, &rolledBack);
+                }
+            }
+
+            // Wipe both tail headers once plaintext is safely restored
+            if (NT_SUCCESS(status)) {
+                status = WriteOnDiskHeader(v, FALSE, physicalLength, 0, 0, 0, NULL, NULL);
+                if (!NT_SUCCESS(status)) {
+                    ULONGLONG rolledBack = 0;
+                    TransformVolumeInPlace(v, activeKey, usableLength, TRUE, activeKey->SparseMode, &rolledBack);
+                }
+            }
+
+            ReleaseCryptoKey(activeKey);
 
             PSENTRYONE_CRYPTO_KEY oldKey = NULL;
             KeAcquireSpinLock(&v->StateLock, &oldIrql);
@@ -491,7 +572,9 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                 oldKey = v->CryptoKey;
                 v->CryptoKey = NULL;
                 v->HasKey = FALSE;
+                v->SparseMode = FALSE;
                 v->KdfIterations = 0;
+                v->UsableLength = 0;
                 RtlSecureZeroMemory(v->KeySalt, sizeof(v->KeySalt));
                 RtlSecureZeroMemory(v->KeyVerifier, sizeof(v->KeyVerifier));
                 v->State = SentryOneStateUnprotected;
@@ -504,6 +587,417 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
             }
         }
 
+        IoReleaseRemoveLock(&v->RemoveLock, Irp);
+        break;
+    }
+
+    case IOCTL_SENTRYONE_BEGIN_TRANSFORM: {
+        if (inLen < sizeof(SENTRYONE_TRANSFORM_BEGIN_REQUEST) ||
+            outLen < sizeof(SENTRYONE_TRANSFORM_BEGIN_RESPONSE) ||
+            sysBuf == NULL) {
+            if (sysBuf != NULL && inLen > 0) {
+                RtlSecureZeroMemory(sysBuf, inLen);
+            }
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+
+        SENTRYONE_TRANSFORM_BEGIN_REQUEST reqCopy;
+        RtlCopyMemory(&reqCopy, sysBuf, sizeof(reqCopy));
+        RtlSecureZeroMemory(sysBuf, inLen);
+
+        if (irpSp->FileObject == NULL) {
+            RtlSecureZeroMemory(&reqCopy, sizeof(reqCopy));
+            status = STATUS_INVALID_HANDLE;
+            break;
+        }
+
+        PVOLUME_FILTER_EXTENSION v = FindVolumeById(reqCopy.VolumeId, Irp);
+        if (!v) {
+            RtlSecureZeroMemory(&reqCopy, sizeof(reqCopy));
+            status = STATUS_NOT_FOUND;
+            break;
+        }
+
+        UCHAR passphrase[SENTRYONE_MAX_PASSPHRASE_LEN] = { 0 };
+        ULONG passphraseLen = 0;
+        BOOLEAN isProtectReq = reqCopy.IsProtect;
+        status = STATUS_SUCCESS;
+
+        if (isProtectReq) {
+            SENTRYONE_KEY_REQUEST keyReq = { 0 };
+            keyReq.VolumeId = reqCopy.VolumeId;
+            keyReq.SessionId = reqCopy.SessionId;
+            keyReq.PassphraseLength = reqCopy.PassphraseLength;
+            RtlCopyMemory(keyReq.MaskedPassphrase, reqCopy.MaskedPassphrase, SENTRYONE_MAX_PASSPHRASE_LEN);
+
+            PCONTROL_HANDLE_CONTEXT handleCtx = (PCONTROL_HANDLE_CONTEXT)irpSp->FileObject->FsContext;
+            status = UnmaskAndConsumeSessionPassphrase(handleCtx, &keyReq, passphrase, &passphraseLen);
+            RtlSecureZeroMemory(&keyReq, sizeof(keyReq));
+
+            if (NT_SUCCESS(status) && IsSystemDriveVolume(v)) {
+                status = STATUS_ACCESS_DENIED;
+            }
+        }
+        RtlSecureZeroMemory(&reqCopy, sizeof(reqCopy));
+
+        if (NT_SUCCESS(status)) {
+            KIRQL oldIrql;
+            BOOLEAN claimed = FALSE;
+            PSENTRYONE_CRYPTO_KEY activeKey = NULL;
+            ULONGLONG physicalLength = 0;
+            ULONGLONG usableLength = 0;
+            BOOLEAN sparseMode = TRUE;
+
+            KeAcquireSpinLock(&v->StateLock, &oldIrql);
+            if (v->TransitionInProgress || v->TransformActive) {
+                status = STATUS_DEVICE_BUSY;
+            }
+            else if (isProtectReq) {
+                if (v->State != SentryOneStateUnprotected) {
+                    status = STATUS_INVALID_DEVICE_STATE;
+                }
+                else {
+                    v->TransitionInProgress = TRUE;
+                    v->TransformActive = TRUE;
+                    v->TransformIsProtect = TRUE;
+                    v->TransformSparseMode = TRUE;
+                    v->TransformOwner = irpSp->FileObject;
+                    claimed = TRUE;
+                }
+            }
+            else {
+                if (v->State != SentryOneStateProtectedUnlocked) {
+                    status = STATUS_INVALID_DEVICE_STATE;
+                }
+                else if (v->CryptoKey == NULL || !v->HasKey) {
+                    status = STATUS_ACCESS_DENIED;
+                }
+                else {
+                    activeKey = v->CryptoKey;
+                    ReferenceCryptoKey(activeKey);
+                    physicalLength = v->PhysicalLength;
+                    usableLength = v->UsableLength;
+                    sparseMode = v->SparseMode;
+                    v->TransitionInProgress = TRUE;
+                    v->TransformActive = TRUE;
+                    v->TransformIsProtect = FALSE;
+                    v->TransformSparseMode = sparseMode;
+                    v->TransformOwner = irpSp->FileObject;
+                    claimed = TRUE;
+                }
+            }
+            KeReleaseSpinLock(&v->StateLock, oldIrql);
+
+            if (claimed) {
+                UCHAR salt[SENTRYONE_SALT_SIZE] = { 0 };
+                UCHAR xtsKey[SENTRYONE_XTS_KEY_SIZE] = { 0 };
+                UCHAR verifier[SENTRYONE_KEY_VERIFIER_SIZE] = { 0 };
+                PSENTRYONE_CRYPTO_KEY sessionKey = NULL;
+                BOOLEAN isProtect = (activeKey == NULL);
+
+                if (isProtect) {
+                    status = SyncQueryLowerVolumeLength(v->LowerDeviceObject, &physicalLength);
+                    if (NT_SUCCESS(status) && physicalLength < SENTRYONE_MIN_VOLUME_SIZE) {
+                        status = STATUS_INVALID_DEVICE_STATE;
+                    }
+                    if (NT_SUCCESS(status)) {
+                        ULONGLONG backupOffset = 0;
+                        ULONGLONG primaryOffset = 0;
+                        ComputeTailLayout(physicalLength, &usableLength, &backupOffset, &primaryOffset);
+                        status = GenerateRandomBytes(salt, sizeof(salt));
+                    }
+                    if (NT_SUCCESS(status)) {
+                        status = DeriveVolumeKeyAndVerifier(
+                            passphrase, passphraseLen,
+                            salt, sizeof(salt),
+                            SENTRYONE_PBKDF2_ITERATIONS,
+                            xtsKey, verifier
+                        );
+                    }
+                    if (NT_SUCCESS(status)) {
+                        status = CreateCryptoKeyContext(v->SelfDeviceObject, xtsKey, TRUE, &sessionKey);
+                    }
+                    sparseMode = TRUE;
+                }
+                else {
+                    if (physicalLength < SENTRYONE_MIN_VOLUME_SIZE) {
+                        status = SyncQueryLowerVolumeLength(v->LowerDeviceObject, &physicalLength);
+                    }
+                    else {
+                        status = STATUS_SUCCESS;
+                    }
+                    if (NT_SUCCESS(status) && usableLength == 0) {
+                        ULONGLONG backupOffset = 0;
+                        ULONGLONG primaryOffset = 0;
+                        ComputeTailLayout(physicalLength, &usableLength, &backupOffset, &primaryOffset);
+                    }
+                    sessionKey = activeKey;
+                    activeKey = NULL;
+                }
+
+                KeAcquireSpinLock(&v->StateLock, &oldIrql);
+                if (NT_SUCCESS(status)) {
+                    v->TransformKey = sessionKey;
+                    sessionKey = NULL;
+                    v->TransformPhysicalLength = physicalLength;
+                    v->TransformUsableLength = usableLength;
+                    v->TransformSparseMode = sparseMode;
+                    if (isProtect) {
+                        v->TransformKdfIterations = SENTRYONE_PBKDF2_ITERATIONS;
+                        RtlCopyMemory(v->TransformSalt, salt, SENTRYONE_SALT_SIZE);
+                        RtlCopyMemory(v->TransformVerifier, verifier, SENTRYONE_KEY_VERIFIER_SIZE);
+                    }
+                }
+                else {
+                    v->TransformActive = FALSE;
+                    v->TransformOwner = NULL;
+                    v->TransformKey = NULL;
+                    v->TransformPhysicalLength = 0;
+                    v->TransformUsableLength = 0;
+                    v->TransformKdfIterations = 0;
+                    RtlSecureZeroMemory(v->TransformSalt, sizeof(v->TransformSalt));
+                    RtlSecureZeroMemory(v->TransformVerifier, sizeof(v->TransformVerifier));
+                    v->TransitionInProgress = FALSE;
+                }
+                KeReleaseSpinLock(&v->StateLock, oldIrql);
+
+                if (sessionKey != NULL) {
+                    ReleaseCryptoKey(sessionKey);
+                }
+                if (activeKey != NULL) {
+                    ReleaseCryptoKey(activeKey);
+                }
+                RtlSecureZeroMemory(salt, sizeof(salt));
+                RtlSecureZeroMemory(xtsKey, sizeof(xtsKey));
+                RtlSecureZeroMemory(verifier, sizeof(verifier));
+
+                if (NT_SUCCESS(status)) {
+                    PSENTRYONE_TRANSFORM_BEGIN_RESPONSE resp = (PSENTRYONE_TRANSFORM_BEGIN_RESPONSE)sysBuf;
+                    RtlZeroMemory(resp, sizeof(*resp));
+                    resp->PhysicalLength = physicalLength;
+                    resp->UsableLength = usableLength;
+                    resp->HeaderSize = SENTRYONE_HEADER_SIZE;
+                    resp->ReservedTail = SENTRYONE_RESERVED_TAIL;
+                    resp->SparseMode = sparseMode;
+                    info = sizeof(*resp);
+                }
+            }
+        }
+
+        RtlSecureZeroMemory(passphrase, sizeof(passphrase));
+        IoReleaseRemoveLock(&v->RemoveLock, Irp);
+        break;
+    }
+
+    case IOCTL_SENTRYONE_TRANSFORM_RANGE: {
+        if (inLen < sizeof(SENTRYONE_TRANSFORM_RANGE_REQUEST) ||
+            outLen < sizeof(SENTRYONE_TRANSFORM_RANGE_RESPONSE) ||
+            sysBuf == NULL) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+
+        SENTRYONE_TRANSFORM_RANGE_REQUEST req;
+        RtlCopyMemory(&req, sysBuf, sizeof(req));
+
+        if (req.Length == 0 || req.Length > SENTRYONE_MAX_TRANSFORM_RANGE ||
+            (req.Offset % SENTRYONE_SECTOR_SIZE) != 0 ||
+            (req.Length % SENTRYONE_SECTOR_SIZE) != 0) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+
+        PVOLUME_FILTER_EXTENSION v = FindVolumeById(req.VolumeId, Irp);
+        if (!v) {
+            status = STATUS_NOT_FOUND;
+            break;
+        }
+
+        PSENTRYONE_CRYPTO_KEY keyCtx = NULL;
+        ULONGLONG usableLength = 0;
+        BOOLEAN skipZeros = TRUE;
+        KIRQL oldIrql;
+
+        KeAcquireSpinLock(&v->StateLock, &oldIrql);
+        if (!v->TransformActive || !v->TransitionInProgress || v->TransformKey == NULL) {
+            status = STATUS_INVALID_DEVICE_STATE;
+        }
+        else if (v->TransformOwner != irpSp->FileObject) {
+            status = STATUS_ACCESS_DENIED;
+        }
+        else {
+            usableLength = v->TransformUsableLength;
+            skipZeros = v->TransformSparseMode;
+            if (req.Offset > usableLength || req.Length > usableLength - req.Offset) {
+                status = STATUS_INVALID_PARAMETER;
+            }
+            else {
+                keyCtx = v->TransformKey;
+                ReferenceCryptoKey(keyCtx);
+                status = STATUS_SUCCESS;
+            }
+        }
+        KeReleaseSpinLock(&v->StateLock, oldIrql);
+
+        if (NT_SUCCESS(status)) {
+            ULONGLONG bytesRead = 0;
+            ULONGLONG bytesWritten = 0;
+            status = TransformRangeInPlace(
+                v,
+                keyCtx,
+                req.Offset,
+                req.Length,
+                req.Encrypt,
+                skipZeros,
+                &bytesRead,
+                &bytesWritten
+            );
+            ReleaseCryptoKey(keyCtx);
+
+            if (NT_SUCCESS(status)) {
+                PSENTRYONE_TRANSFORM_RANGE_RESPONSE resp = (PSENTRYONE_TRANSFORM_RANGE_RESPONSE)sysBuf;
+                resp->BytesRead = bytesRead;
+                resp->BytesWritten = bytesWritten;
+                info = sizeof(*resp);
+            }
+        }
+
+        IoReleaseRemoveLock(&v->RemoveLock, Irp);
+        break;
+    }
+
+    case IOCTL_SENTRYONE_END_TRANSFORM: {
+        if (inLen < sizeof(SENTRYONE_TRANSFORM_END_REQUEST) || sysBuf == NULL) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+
+        PSENTRYONE_TRANSFORM_END_REQUEST req = (PSENTRYONE_TRANSFORM_END_REQUEST)sysBuf;
+        PVOLUME_FILTER_EXTENSION v = FindVolumeById(req->VolumeId, Irp);
+        if (!v) {
+            status = STATUS_NOT_FOUND;
+            break;
+        }
+
+        BOOLEAN isProtect = FALSE;
+        BOOLEAN sparseMode = FALSE;
+        ULONGLONG physicalLength = 0;
+        ULONGLONG usableLength = 0;
+        ULONG iterations = 0;
+        UCHAR salt[SENTRYONE_SALT_SIZE] = { 0 };
+        UCHAR verifier[SENTRYONE_KEY_VERIFIER_SIZE] = { 0 };
+        PSENTRYONE_CRYPTO_KEY transformKey = NULL;
+        KIRQL oldIrql;
+
+        KeAcquireSpinLock(&v->StateLock, &oldIrql);
+        if (!v->TransformActive || !v->TransitionInProgress) {
+            status = STATUS_INVALID_DEVICE_STATE;
+        }
+        else if (v->TransformOwner != irpSp->FileObject) {
+            status = STATUS_ACCESS_DENIED;
+        }
+        else {
+            isProtect = v->TransformIsProtect;
+            sparseMode = v->TransformSparseMode;
+            physicalLength = v->TransformPhysicalLength;
+            usableLength = v->TransformUsableLength;
+            iterations = v->TransformKdfIterations;
+            RtlCopyMemory(salt, v->TransformSalt, SENTRYONE_SALT_SIZE);
+            RtlCopyMemory(verifier, v->TransformVerifier, SENTRYONE_KEY_VERIFIER_SIZE);
+            if (!req->Commit) {
+                transformKey = v->TransformKey;
+                v->TransformKey = NULL;
+                v->TransformActive = FALSE;
+                v->TransformOwner = NULL;
+                v->TransformPhysicalLength = 0;
+                v->TransformUsableLength = 0;
+                v->TransformKdfIterations = 0;
+                RtlSecureZeroMemory(v->TransformSalt, sizeof(v->TransformSalt));
+                RtlSecureZeroMemory(v->TransformVerifier, sizeof(v->TransformVerifier));
+                v->TransitionInProgress = FALSE;
+            }
+            status = STATUS_SUCCESS;
+        }
+        KeReleaseSpinLock(&v->StateLock, oldIrql);
+
+        if (NT_SUCCESS(status)) {
+            if (!req->Commit) {
+                if (transformKey != NULL) {
+                    ReleaseCryptoKey(transformKey);
+                }
+            }
+            else {
+                // Commit: write (Protect) or wipe (Unprotect) dual checksummed tail headers.
+                // If header I/O fails, keep the session active so user-mode can roll back and abort.
+                if (isProtect) {
+                    status = WriteOnDiskHeader(
+                        v,
+                        TRUE,
+                        physicalLength,
+                        usableLength,
+                        SENTRYONE_HDR_FLAG_ENCRYPTED | (sparseMode ? SENTRYONE_HDR_FLAG_SPARSE : 0),
+                        iterations,
+                        salt,
+                        verifier
+                    );
+                }
+                else {
+                    status = WriteOnDiskHeader(v, FALSE, physicalLength, 0, 0, 0, NULL, NULL);
+                }
+
+                if (NT_SUCCESS(status)) {
+                    PSENTRYONE_CRYPTO_KEY keyToRelease = NULL;
+                    PSENTRYONE_CRYPTO_KEY transformKeyToRelease = NULL;
+                    KeAcquireSpinLock(&v->StateLock, &oldIrql);
+                    if (isProtect) {
+                        v->CryptoKey = v->TransformKey;
+                        v->TransformKey = NULL;
+                        v->PhysicalLength = physicalLength;
+                        v->UsableLength = usableLength;
+                        v->KdfIterations = iterations;
+                        RtlCopyMemory(v->KeySalt, salt, SENTRYONE_SALT_SIZE);
+                        RtlCopyMemory(v->KeyVerifier, verifier, SENTRYONE_KEY_VERIFIER_SIZE);
+                        v->HasKey = TRUE;
+                        v->SparseMode = sparseMode;
+                        v->HeaderProbed = TRUE;
+                        v->State = SentryOneStateProtectedUnlocked;
+                    }
+                    else {
+                        keyToRelease = v->CryptoKey;
+                        v->CryptoKey = NULL;
+                        transformKeyToRelease = v->TransformKey;
+                        v->TransformKey = NULL;
+                        v->HasKey = FALSE;
+                        v->SparseMode = FALSE;
+                        v->KdfIterations = 0;
+                        v->UsableLength = 0;
+                        RtlSecureZeroMemory(v->KeySalt, sizeof(v->KeySalt));
+                        RtlSecureZeroMemory(v->KeyVerifier, sizeof(v->KeyVerifier));
+                        v->State = SentryOneStateUnprotected;
+                    }
+                    v->TransformActive = FALSE;
+                    v->TransformOwner = NULL;
+                    v->TransformPhysicalLength = 0;
+                    v->TransformUsableLength = 0;
+                    v->TransformKdfIterations = 0;
+                    RtlSecureZeroMemory(v->TransformSalt, sizeof(v->TransformSalt));
+                    RtlSecureZeroMemory(v->TransformVerifier, sizeof(v->TransformVerifier));
+                    v->TransitionInProgress = FALSE;
+                    KeReleaseSpinLock(&v->StateLock, oldIrql);
+
+                    if (transformKeyToRelease != NULL) {
+                        ReleaseCryptoKey(transformKeyToRelease);
+                    }
+                    if (keyToRelease != NULL) {
+                        ReleaseCryptoKey(keyToRelease);
+                    }
+                }
+            }
+        }
+
+        RtlSecureZeroMemory(salt, sizeof(salt));
+        RtlSecureZeroMemory(verifier, sizeof(verifier));
         IoReleaseRemoveLock(&v->RemoveLock, Irp);
         break;
     }
@@ -561,11 +1055,44 @@ NTSTATUS DispatchCreateClose(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
             }
         }
         else if (irpSp->MajorFunction == IRP_MJ_CLOSE) {
-            if (irpSp->FileObject != NULL && irpSp->FileObject->FsContext != NULL) {
-                PCONTROL_HANDLE_CONTEXT handleCtx = (PCONTROL_HANDLE_CONTEXT)irpSp->FileObject->FsContext;
-                irpSp->FileObject->FsContext = NULL;
-                RtlSecureZeroMemory(handleCtx->Nonce, sizeof(handleCtx->Nonce));
-                ExFreePoolWithTag(handleCtx, SENTRYONE_POOL_TAG);
+            if (irpSp->FileObject != NULL) {
+                // Release any abandoned transform session owned by this closing handle
+                PFILE_OBJECT closingFo = irpSp->FileObject;
+                PSENTRYONE_CRYPTO_KEY orphanedKeys[SENTRYONE_MAX_VOLUMES] = { 0 };
+                ULONG orphanCount = 0;
+                KIRQL listIrql;
+                KeAcquireSpinLock(&g_VolumeListLock, &listIrql);
+                for (PLIST_ENTRY e = g_VolumeList.Flink; e != &g_VolumeList; e = e->Flink) {
+                    PVOLUME_FILTER_EXTENSION v = CONTAINING_RECORD(e, VOLUME_FILTER_EXTENSION, ListEntry);
+                    KIRQL stIrql;
+                    KeAcquireSpinLock(&v->StateLock, &stIrql);
+                    if (v->TransformActive && v->TransformOwner == closingFo) {
+                        if (v->TransformKey != NULL && orphanCount < SENTRYONE_MAX_VOLUMES) {
+                            orphanedKeys[orphanCount++] = v->TransformKey;
+                        }
+                        v->TransformKey = NULL;
+                        v->TransformActive = FALSE;
+                        v->TransformOwner = NULL;
+                        v->TransformPhysicalLength = 0;
+                        v->TransformUsableLength = 0;
+                        v->TransformKdfIterations = 0;
+                        RtlSecureZeroMemory(v->TransformSalt, sizeof(v->TransformSalt));
+                        RtlSecureZeroMemory(v->TransformVerifier, sizeof(v->TransformVerifier));
+                        v->TransitionInProgress = FALSE;
+                    }
+                    KeReleaseSpinLock(&v->StateLock, stIrql);
+                }
+                KeReleaseSpinLock(&g_VolumeListLock, listIrql);
+                for (ULONG i = 0; i < orphanCount; i++) {
+                    ReleaseCryptoKey(orphanedKeys[i]);
+                }
+
+                if (irpSp->FileObject->FsContext != NULL) {
+                    PCONTROL_HANDLE_CONTEXT handleCtx = (PCONTROL_HANDLE_CONTEXT)irpSp->FileObject->FsContext;
+                    irpSp->FileObject->FsContext = NULL;
+                    RtlSecureZeroMemory(handleCtx->Nonce, sizeof(handleCtx->Nonce));
+                    ExFreePoolWithTag(handleCtx, SENTRYONE_POOL_TAG);
+                }
             }
         }
 
@@ -622,28 +1149,46 @@ NTSTATUS VolumeLengthCompletionRoutine(
         ULONG ioctl = irpSp->Parameters.DeviceIoControl.IoControlCode;
         ULONG_PTR info = Irp->IoStatus.Information;
 
+        KIRQL oldIrql;
+        ULONGLONG usableLen = 0;
+        KeAcquireSpinLock(&volExt->StateLock, &oldIrql);
+        usableLen = volExt->UsableLength;
+        KeReleaseSpinLock(&volExt->StateLock, oldIrql);
+
         if (ioctl == IOCTL_DISK_GET_LENGTH_INFO && info >= sizeof(GET_LENGTH_INFORMATION)) {
             PGET_LENGTH_INFORMATION lenInfo = (PGET_LENGTH_INFORMATION)Irp->AssociatedIrp.SystemBuffer;
-            if (lenInfo->Length.QuadPart > SENTRYONE_HEADER_SIZE) {
-                lenInfo->Length.QuadPart -= SENTRYONE_HEADER_SIZE;
+            if (usableLen > 0 && (ULONGLONG)lenInfo->Length.QuadPart > usableLen) {
+                lenInfo->Length.QuadPart = (LONGLONG)usableLen;
+            }
+            else if (lenInfo->Length.QuadPart > SENTRYONE_RESERVED_TAIL) {
+                lenInfo->Length.QuadPart -= SENTRYONE_RESERVED_TAIL;
             }
         }
         else if (ioctl == IOCTL_DISK_GET_PARTITION_INFO_EX && info >= sizeof(PARTITION_INFORMATION_EX)) {
             PPARTITION_INFORMATION_EX partInfo = (PPARTITION_INFORMATION_EX)Irp->AssociatedIrp.SystemBuffer;
-            if (partInfo->PartitionLength.QuadPart > SENTRYONE_HEADER_SIZE) {
-                partInfo->PartitionLength.QuadPart -= SENTRYONE_HEADER_SIZE;
+            if (usableLen > 0 && (ULONGLONG)partInfo->PartitionLength.QuadPart > usableLen) {
+                partInfo->PartitionLength.QuadPart = (LONGLONG)usableLen;
+            }
+            else if (partInfo->PartitionLength.QuadPart > SENTRYONE_RESERVED_TAIL) {
+                partInfo->PartitionLength.QuadPart -= SENTRYONE_RESERVED_TAIL;
             }
         }
         else if (ioctl == IOCTL_DISK_GET_PARTITION_INFO && info >= sizeof(PARTITION_INFORMATION)) {
             PPARTITION_INFORMATION partInfo = (PPARTITION_INFORMATION)Irp->AssociatedIrp.SystemBuffer;
-            if (partInfo->PartitionLength.QuadPart > SENTRYONE_HEADER_SIZE) {
-                partInfo->PartitionLength.QuadPart -= SENTRYONE_HEADER_SIZE;
+            if (usableLen > 0 && (ULONGLONG)partInfo->PartitionLength.QuadPart > usableLen) {
+                partInfo->PartitionLength.QuadPart = (LONGLONG)usableLen;
+            }
+            else if (partInfo->PartitionLength.QuadPart > SENTRYONE_RESERVED_TAIL) {
+                partInfo->PartitionLength.QuadPart -= SENTRYONE_RESERVED_TAIL;
             }
         }
         else if (ioctl == IOCTL_DISK_GET_DRIVE_GEOMETRY_EX && info >= FIELD_OFFSET(DISK_GEOMETRY_EX, Data)) {
             PDISK_GEOMETRY_EX geomEx = (PDISK_GEOMETRY_EX)Irp->AssociatedIrp.SystemBuffer;
-            if (geomEx->DiskSize.QuadPart > SENTRYONE_HEADER_SIZE) {
-                geomEx->DiskSize.QuadPart -= SENTRYONE_HEADER_SIZE;
+            if (usableLen > 0 && (ULONGLONG)geomEx->DiskSize.QuadPart > usableLen) {
+                geomEx->DiskSize.QuadPart = (LONGLONG)usableLen;
+            }
+            else if (geomEx->DiskSize.QuadPart > SENTRYONE_RESERVED_TAIL) {
+                geomEx->DiskSize.QuadPart -= SENTRYONE_RESERVED_TAIL;
             }
         }
     }
