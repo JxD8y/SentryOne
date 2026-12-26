@@ -8,6 +8,7 @@ namespace SentryClient
 {
     bool NormalizeDriveRoot(LPCWSTR input, WCHAR outRoot[4]);
     bool NormalizeDriveColon(LPCWSTR input, WCHAR outColon[3]);
+    bool IsMountedBlockDrive(LPCWSTR mountPoint);
     bool IsSystemDrive(LPCWSTR mountPoint);
     std::wstring BuildVolumeWin32Path(const SENTRYONE_VOLUME_INFO& vol);
 

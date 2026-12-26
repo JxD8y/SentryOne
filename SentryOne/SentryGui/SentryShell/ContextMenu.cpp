@@ -84,10 +84,9 @@ public:
                 WCHAR path[MAX_PATH + 1] = {};
                 if (DragQueryFileW(hDrop, 0, path, MAX_PATH) > 0)
                 {
-                    if (IsDriveRootPath(path, m_DriveRoot))
+                    if (IsDriveRootPath(path, m_DriveRoot) && GetCachedDriveState(m_DriveRoot, m_State, true))
                     {
                         m_HasDrive = true;
-                        GetCachedDriveState(m_DriveRoot, m_State);
                     }
                 }
             }

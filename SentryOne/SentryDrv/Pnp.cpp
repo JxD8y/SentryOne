@@ -145,8 +145,31 @@
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
+static BOOLEAN IsSupportedBlockVolumePdo(_In_ PDEVICE_OBJECT PhysicalDeviceObject)
+{
+    if (PhysicalDeviceObject == NULL) {
+        return FALSE;
+    }
+
+    DEVICE_TYPE devType = PhysicalDeviceObject->DeviceType;
+    if (devType != FILE_DEVICE_DISK && devType != FILE_DEVICE_MASS_STORAGE) {
+        return FALSE;
+    }
+
+    if ((PhysicalDeviceObject->Characteristics & FILE_READ_ONLY_DEVICE) != 0) {
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
 NTSTATUS AddDevice(_In_ PDRIVER_OBJECT DriverObject, _In_ PDEVICE_OBJECT PhysicalDeviceObject)
 {
+    if (!IsSupportedBlockVolumePdo(PhysicalDeviceObject)) {
+        // Ignore non-block / optical / network / read-only devices
+        return STATUS_SUCCESS;
+    }
+
     PDEVICE_OBJECT filterDo = NULL;
     NTSTATUS status = IoCreateDevice(
         DriverObject,

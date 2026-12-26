@@ -114,52 +114,69 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
         PSENTRYONE_QUERY_RESPONSE resp = (PSENTRYONE_QUERY_RESPONSE)sysBuf;
         RtlZeroMemory(resp, sizeof(SENTRYONE_QUERY_RESPONSE));
 
-        // Snapshot volume pointers with RemoveLock held so we can safely drop
-        // g_VolumeListLock and query Mount Manager at PASSIVE_LEVEL.
-        PVOLUME_FILTER_EXTENSION snapshot[SENTRYONE_MAX_VOLUMES];
+        // Snapshot up to 2x max volumes so unmounted system partitions (EFI/MSR/Recovery)
+        // don't crowd out real mounted block drives.
+        const ULONG maxSnapshots = SENTRYONE_MAX_VOLUMES * 2;
+        PVOLUME_FILTER_EXTENSION snapshot[SENTRYONE_MAX_VOLUMES * 2];
         ULONG snapshotCount = 0;
 
         KIRQL oldIrql;
         KeAcquireSpinLock(&g_VolumeListLock, &oldIrql);
-        for (PLIST_ENTRY e = g_VolumeList.Flink; e != &g_VolumeList && snapshotCount < SENTRYONE_MAX_VOLUMES; e = e->Flink) {
+        for (PLIST_ENTRY e = g_VolumeList.Flink; e != &g_VolumeList && snapshotCount < maxSnapshots; e = e->Flink) {
             PVOLUME_FILTER_EXTENSION v = CONTAINING_RECORD(e, VOLUME_FILTER_EXTENSION, ListEntry);
-            if (!NT_SUCCESS(IoAcquireRemoveLock(&v->RemoveLock, Irp))) {
+
+            // Only consider writable block devices (skip CD/DVD/network/non-disk)
+            if (v->PhysicalDeviceObject == NULL) {
+                continue;
+            }
+            DEVICE_TYPE devType = v->PhysicalDeviceObject->DeviceType;
+            if ((devType != FILE_DEVICE_DISK && devType != FILE_DEVICE_MASS_STORAGE) ||
+                (v->PhysicalDeviceObject->Characteristics & FILE_READ_ONLY_DEVICE) != 0) {
                 continue;
             }
 
-            PSENTRYONE_VOLUME_INFO slot = &resp->Volumes[snapshotCount];
-            slot->VolumeId = v->VolumeId;
-            RtlStringCchCopyW(slot->DeviceName, SENTRYONE_VOL_NAME_LEN, v->DeviceName);
-
-            KeAcquireSpinLockAtDpcLevel(&v->StateLock);
-            slot->State = v->State;
-            slot->HasKeyLoaded = v->HasKey;
-            KeReleaseSpinLockFromDpcLevel(&v->StateLock);
+            if (!NT_SUCCESS(IoAcquireRemoveLock(&v->RemoveLock, Irp))) {
+                continue;
+            }
 
             snapshot[snapshotCount++] = v;
         }
         KeReleaseSpinLock(&g_VolumeListLock, oldIrql);
 
-        // Fetch live DOS mount points (drive letters or folder mount paths) at PASSIVE_LEVEL
+        // Fetch live DOS mount points at PASSIVE_LEVEL and emit ONLY mounted drives
+        ULONG outCount = 0;
         for (ULONG i = 0; i < snapshotCount; i++) {
             PVOLUME_FILTER_EXTENSION v = snapshot[i];
-            PSENTRYONE_VOLUME_INFO slot = &resp->Volumes[i];
+            WCHAR mountPoint[SENTRYONE_MOUNT_POINT_LEN] = { 0 };
 
-            NTSTATUS mpStatus = QueryVolumeMountPoint(v, slot->MountPoint, SENTRYONE_MOUNT_POINT_LEN);
+            NTSTATUS mpStatus = QueryVolumeMountPoint(v, mountPoint, SENTRYONE_MOUNT_POINT_LEN);
+            BOOLEAN hasMount = (NT_SUCCESS(mpStatus) || mpStatus == STATUS_BUFFER_OVERFLOW) &&
+                               (mountPoint[0] != L'\0');
+
             KeAcquireSpinLock(&v->StateLock, &oldIrql);
-            if (NT_SUCCESS(mpStatus) || mpStatus == STATUS_BUFFER_OVERFLOW) {
-                RtlStringCchCopyW(v->MountPoint, SENTRYONE_MOUNT_POINT_LEN, slot->MountPoint);
+            if (hasMount) {
+                RtlStringCchCopyW(v->MountPoint, SENTRYONE_MOUNT_POINT_LEN, mountPoint);
             }
             else {
-                slot->MountPoint[0] = L'\0';
                 v->MountPoint[0] = L'\0';
             }
+            SENTRYONE_VOLUME_STATE state = v->State;
+            BOOLEAN hasKey = v->HasKey;
             KeReleaseSpinLock(&v->StateLock, oldIrql);
+
+            if (hasMount && outCount < SENTRYONE_MAX_VOLUMES) {
+                PSENTRYONE_VOLUME_INFO slot = &resp->Volumes[outCount++];
+                slot->VolumeId = v->VolumeId;
+                RtlStringCchCopyW(slot->DeviceName, SENTRYONE_VOL_NAME_LEN, v->DeviceName);
+                RtlStringCchCopyW(slot->MountPoint, SENTRYONE_MOUNT_POINT_LEN, mountPoint);
+                slot->State = state;
+                slot->HasKeyLoaded = hasKey;
+            }
 
             IoReleaseRemoveLock(&v->RemoveLock, Irp);
         }
 
-        resp->Count = snapshotCount;
+        resp->Count = outCount;
         info = sizeof(SENTRYONE_QUERY_RESPONSE);
         status = STATUS_SUCCESS;
         break;

@@ -64,6 +64,7 @@ struct AppState
 {
     AppMode Mode = AppMode::Manager;
     DriverInstallStatus DriverStatus = DriverInstallStatus::Unknown;
+    bool    LaunchedFromCli = false;
     bool    OpenAfterUnlock = false;
     bool    ShouldQuit = false;
     bool    ShowDebugPane = false;
@@ -427,10 +428,13 @@ static void RefreshVolumes()
     g_App.DriverStatus = DriverInstallStatus::Connected;
     g_App.LastDriverError = ERROR_SUCCESS;
     for (ULONG i = 0; i < resp.Count; i++)
-        g_App.Volumes.push_back(resp.Volumes[i]);
+    {
+        if (SentryClient::IsMountedBlockDrive(resp.Volumes[i].MountPoint))
+            g_App.Volumes.push_back(resp.Volumes[i]);
+    }
 
     PublishVolumeStatesToRegistry(g_App.Volumes);
-    AddLog("[DRV] Loaded " + std::to_string(g_App.Volumes.size()) + " volume(s) from SentryDrv.");
+    AddLog("[DRV] Loaded " + std::to_string(g_App.Volumes.size()) + " mounted block volume(s) from SentryDrv.");
 
     if (!g_App.TargetArg.empty())
     {
@@ -728,16 +732,19 @@ static void PopInputStyle()
 
 static std::string VolumeDisplayName(const SENTRYONE_VOLUME_INFO& vol)
 {
-    if (vol.MountPoint[0] != L'\0')
-        return WideToUtf8(vol.MountPoint) + "\\";
-    return WideToUtf8(vol.DeviceName);
+    std::string name = WideToUtf8(vol.MountPoint);
+    if (!name.empty() && name.back() != '\\' && name.back() != '/')
+        name += "\\";
+    return name;
 }
 
 static void RenderVolumeSubtitle()
 {
-    std::string meta = "Device: " + WideToUtf8(g_App.TargetVolume.DeviceName);
+    std::string meta = "Mount: " + VolumeDisplayName(g_App.TargetVolume);
     if (!g_App.TargetLabel.empty())
         meta = WideToUtf8(g_App.TargetLabel) + "  |  " + meta;
+    if (!g_App.TargetFs.empty())
+        meta += "  [" + WideToUtf8(g_App.TargetFs) + "]";
     if (g_App.TargetSizeBytes > 0)
         meta += "  (" + FormatBytes(g_App.TargetSizeBytes) + ")";
     ImGui::TextColored(ImVec4(0.58f, 0.63f, 0.72f, 1.00f), "%s", meta.c_str());
@@ -973,9 +980,13 @@ static void RenderActionCard(float cardWidth, float cardHeight)
 
                         if (ok)
                         {
-                            SentryClient::DismountVolume(g_App.TargetVolume, nullptr);
+                            SENTRYONE_VOLUME_INFO unlockedVol = g_App.TargetVolume;
+                            SentryClient::DismountVolume(unlockedVol, nullptr);
+                            g_App.TargetArg.clear();
+                            g_App.HasTargetVolume = false;
+                            g_App.ShowPassword = false;
                             RefreshVolumes();
-                            SentryClient::NotifyShellDriveChanged(g_App.TargetVolume.MountPoint);
+                            SentryClient::NotifyShellDriveChanged(unlockedVol.MountPoint);
                             g_App.StatusMessage = "Volume unlocked successfully.";
                             g_App.StatusIsError = false;
                             g_App.StatusIsSuccess = true;
@@ -983,8 +994,16 @@ static void RenderActionCard(float cardWidth, float cardHeight)
 
                             if (g_App.OpenAfterUnlock)
                             {
-                                SentryClient::OpenDriveInExplorer(g_App.TargetVolume.MountPoint);
+                                SentryClient::OpenDriveInExplorer(unlockedVol.MountPoint);
                                 g_App.ShouldQuit = true;
+                            }
+                            else if (g_App.LaunchedFromCli)
+                            {
+                                g_App.ShouldQuit = true;
+                            }
+                            else
+                            {
+                                g_App.Mode = AppMode::Manager;
                             }
                         }
                         else
@@ -1221,6 +1240,7 @@ static bool ParseCommandLine(PWSTR cmdLine, int& outExitCode)
         }
         if (_wcsicmp(cmd.c_str(), L"--unlock") == 0 && argc >= 3)
         {
+            g_App.LaunchedFromCli = true;
             g_App.Mode = AppMode::Unlock;
             g_App.TargetArg = argv[2];
             for (int i = 3; i < argc; i++)
@@ -1231,16 +1251,19 @@ static bool ParseCommandLine(PWSTR cmdLine, int& outExitCode)
         }
         else if (_wcsicmp(cmd.c_str(), L"--protect") == 0 && argc >= 3)
         {
+            g_App.LaunchedFromCli = true;
             g_App.Mode = AppMode::Protect;
             g_App.TargetArg = argv[2];
         }
         else if (_wcsicmp(cmd.c_str(), L"--unprotect") == 0 && argc >= 3)
         {
+            g_App.LaunchedFromCli = true;
             g_App.Mode = AppMode::Unprotect;
             g_App.TargetArg = argv[2];
         }
         else if (_wcsicmp(cmd.c_str(), L"--lock") == 0 && argc >= 3)
         {
+            g_App.LaunchedFromCli = true;
             g_App.Mode = AppMode::Lock;
             g_App.TargetArg = argv[2];
             RefreshVolumes();
@@ -1252,6 +1275,7 @@ static bool ParseCommandLine(PWSTR cmdLine, int& outExitCode)
         }
         else if (_wcsicmp(cmd.c_str(), L"--open") == 0 && argc >= 3)
         {
+            g_App.LaunchedFromCli = true;
             g_App.TargetArg = argv[2];
             RefreshVolumes();
             if (g_App.HasTargetVolume && g_App.TargetVolume.State == SentryOneStateProtectedLocked)

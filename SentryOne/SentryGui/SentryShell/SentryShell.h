@@ -25,7 +25,7 @@ inline void DllAddRef() { InterlockedIncrement(&g_DllRefCount); }
 inline void DllRelease() { InterlockedDecrement(&g_DllRefCount); }
 
 // Cached drive state lookup safe for Explorer's unelevated context
-bool GetCachedDriveState(LPCWSTR path, SENTRYONE_VOLUME_STATE& outState);
+bool GetCachedDriveState(LPCWSTR path, SENTRYONE_VOLUME_STATE& outState, bool forceRefresh = false);
 bool IsDriveRootPath(LPCWSTR path, WCHAR outRoot[4]);
 
 // Out-of-process launch helper (never hosts ImGui/D3D inside explorer.exe)

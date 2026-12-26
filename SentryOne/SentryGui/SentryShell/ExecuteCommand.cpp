@@ -109,7 +109,7 @@ public:
                 if (IsDriveRootPath(path, root))
                 {
                     SENTRYONE_VOLUME_STATE state = SentryOneStateUnprotected;
-                    GetCachedDriveState(root, state);
+                    GetCachedDriveState(root, state, true);
 
                     if (state == SentryOneStateProtectedLocked)
                     {

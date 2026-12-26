@@ -109,6 +109,8 @@ STDAPI DllRegisterServer()
         nullptr, guidStr);
 
     // 3. Drive Double-Click / Open Intercept (backs up previous default verb cleanly)
+    // NOTE: Do NOT set ProgrammaticAccessOnly here — Explorer skips ProgrammaticAccessOnly
+    // verbs on interactive double-click and falls through to Drive\shell\encrypt-bde (BitLocker).
     WCHAR prevVerb[128] = {};
     if (ReadRegString(HKEY_CLASSES_ROOT, L"Drive\\shell", nullptr, prevVerb, ARRAYSIZE(prevVerb)) &&
         _wcsicmp(prevVerb, L"SentryOneOpen") != 0)
@@ -116,8 +118,18 @@ STDAPI DllRegisterServer()
         ok &= SetRegString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\SentryOne", L"PreviousDriveDefaultVerb", prevVerb);
     }
 
+    // Clean up any leftover ProgrammaticAccessOnly from earlier installs
+    HKEY hOpenVerb = nullptr;
+    if (RegOpenKeyExW(HKEY_CLASSES_ROOT, L"Drive\\shell\\SentryOneOpen", 0, KEY_WRITE, &hOpenVerb) == ERROR_SUCCESS)
+    {
+        RegDeleteValueW(hOpenVerb, L"ProgrammaticAccessOnly");
+        RegCloseKey(hOpenVerb);
+    }
+
     StringFromGUID2(CLSID_SentryOpenCommand, guidStr, ARRAYSIZE(guidStr));
-    ok &= SetRegString(HKEY_CLASSES_ROOT, L"Drive\\shell\\SentryOneOpen", L"ProgrammaticAccessOnly", L"");
+    ok &= SetRegString(HKEY_CLASSES_ROOT, L"Drive\\shell\\SentryOneOpen", nullptr, L"Open");
+    ok &= SetRegString(HKEY_CLASSES_ROOT, L"Drive\\shell\\SentryOneOpen", L"Position", L"Top");
+    ok &= SetRegString(HKEY_CLASSES_ROOT, L"Drive\\shell\\SentryOneOpen", L"MultiSelectModel", L"Single");
     ok &= SetRegString(HKEY_CLASSES_ROOT, L"Drive\\shell\\SentryOneOpen\\command", L"DelegateExecute", guidStr);
     ok &= SetRegString(HKEY_CLASSES_ROOT, L"Drive\\shell", nullptr, L"SentryOneOpen");
 

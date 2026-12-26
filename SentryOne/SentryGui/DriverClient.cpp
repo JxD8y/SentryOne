@@ -43,6 +43,44 @@ namespace SentryClient
         return true;
     }
 
+    bool IsMountedBlockDrive(LPCWSTR mountPoint)
+    {
+        if (!mountPoint || !mountPoint[0])
+            return false;
+
+        // Reject raw NT object paths like \Device\HarddiskVolume3
+        if (mountPoint[0] == L'\\' || mountPoint[0] == L'/')
+            return false;
+
+        WCHAR root[4] = {};
+        if (NormalizeDriveRoot(mountPoint, root))
+        {
+            UINT driveType = GetDriveTypeW(root);
+            return driveType == DRIVE_FIXED || driveType == DRIVE_REMOVABLE;
+        }
+
+        // Folder-mounted volume (e.g., C:\Mount\Vol)
+        if (((mountPoint[0] >= L'a' && mountPoint[0] <= L'z') ||
+             (mountPoint[0] >= L'A' && mountPoint[0] <= L'Z')) &&
+            mountPoint[1] == L':' &&
+            (mountPoint[2] == L'\\' || mountPoint[2] == L'/'))
+        {
+            WCHAR hostRoot[4] = { (WCHAR)towupper(mountPoint[0]), L':', L'\\', L'\0' };
+            UINT hostType = GetDriveTypeW(hostRoot);
+            if (hostType != DRIVE_FIXED && hostType != DRIVE_REMOVABLE)
+                return false;
+
+            std::wstring fullPath = mountPoint;
+            if (fullPath.back() != L'\\' && fullPath.back() != L'/')
+                fullPath += L'\\';
+
+            UINT mpType = GetDriveTypeW(fullPath.c_str());
+            return mpType == DRIVE_FIXED || mpType == DRIVE_REMOVABLE;
+        }
+
+        return false;
+    }
+
     bool IsSystemDrive(LPCWSTR mountPoint)
     {
         WCHAR volColon[3];

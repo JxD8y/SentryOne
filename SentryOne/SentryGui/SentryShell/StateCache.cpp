@@ -29,21 +29,24 @@ static void LoadRegistryDriveStates(SENTRYONE_VOLUME_STATE outStates[26])
     RegCloseKey(hKey);
 }
 
-static void RefreshCacheIfNeeded()
+static void RefreshCacheIfNeeded(bool forceRefresh)
 {
     ULONGLONG now = GetTickCount64();
-    AcquireSRWLockShared(&g_CacheLock);
-    ULONGLONG age = now - g_LastRefreshTick;
-    ULONGLONG ttl = g_DriverAvailable ? 1000 : 2500;
-    bool fresh = (g_LastRefreshTick != 0 && age < ttl);
-    ReleaseSRWLockShared(&g_CacheLock);
-    if (fresh)
-        return;
+    if (!forceRefresh)
+    {
+        AcquireSRWLockShared(&g_CacheLock);
+        ULONGLONG age = now - g_LastRefreshTick;
+        ULONGLONG ttl = g_DriverAvailable ? 1000 : 2500;
+        bool fresh = (g_LastRefreshTick != 0 && age < ttl);
+        ReleaseSRWLockShared(&g_CacheLock);
+        if (fresh)
+            return;
+    }
 
     AcquireSRWLockExclusive(&g_CacheLock);
     now = GetTickCount64();
-    ttl = g_DriverAvailable ? 1000 : 2500;
-    if (g_LastRefreshTick == 0 || (now - g_LastRefreshTick) >= ttl)
+    ULONGLONG ttl = g_DriverAvailable ? 1000 : 2500;
+    if (forceRefresh || g_LastRefreshTick == 0 || (now - g_LastRefreshTick) >= ttl)
     {
         g_LastRefreshTick = now;
         for (int i = 0; i < 26; i++)
@@ -56,6 +59,8 @@ static void RefreshCacheIfNeeded()
             g_DriverAvailable = true;
             for (ULONG i = 0; i < resp.Count; i++)
             {
+                if (!SentryClient::IsMountedBlockDrive(resp.Volumes[i].MountPoint))
+                    continue;
                 WCHAR colon[3];
                 if (SentryClient::NormalizeDriveColon(resp.Volumes[i].MountPoint, colon))
                 {
@@ -88,7 +93,7 @@ bool IsDriveRootPath(LPCWSTR path, WCHAR outRoot[4])
     return SentryClient::NormalizeDriveRoot(path, outRoot);
 }
 
-bool GetCachedDriveState(LPCWSTR path, SENTRYONE_VOLUME_STATE& outState)
+bool GetCachedDriveState(LPCWSTR path, SENTRYONE_VOLUME_STATE& outState, bool forceRefresh)
 {
     outState = SentryOneStateUnprotected;
 
@@ -96,11 +101,14 @@ bool GetCachedDriveState(LPCWSTR path, SENTRYONE_VOLUME_STATE& outState)
     if (!IsDriveRootPath(path, root))
         return false;
 
+    if (!SentryClient::IsMountedBlockDrive(root))
+        return false;
+
     int idx = root[0] - L'A';
     if (idx < 0 || idx >= 26)
         return false;
 
-    RefreshCacheIfNeeded();
+    RefreshCacheIfNeeded(forceRefresh);
 
     AcquireSRWLockShared(&g_CacheLock);
     outState = g_DriveStates[idx];
