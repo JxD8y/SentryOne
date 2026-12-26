@@ -21,6 +21,95 @@
     return found;
 }
 
+ULONGLONG ComputeHeaderChecksum(_In_ const SENTRYONE_DISK_HEADER* Hdr)
+{
+    const UCHAR* bytes = (const UCHAR*)Hdr;
+    ULONG len = FIELD_OFFSET(SENTRYONE_DISK_HEADER, HeaderChecksum);
+    ULONGLONG hash = 14695981039346656037ULL; // FNV-1a 64-bit offset basis
+    for (ULONG i = 0; i < len; i++) {
+        hash ^= (ULONGLONG)bytes[i];
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+VOID ComputeTailLayout(
+    _In_ ULONGLONG PhysicalLength,
+    _Out_ PULONGLONG OutUsableLength,
+    _Out_ PULONGLONG OutBackupOffset,
+    _Out_ PULONGLONG OutPrimaryOffset
+)
+{
+    ULONGLONG tailBase = PhysicalLength & ~((ULONGLONG)SENTRYONE_HEADER_SIZE - 1ULL);
+    *OutBackupOffset = tailBase - SENTRYONE_RESERVED_TAIL;
+    *OutPrimaryOffset = tailBase - SENTRYONE_HEADER_SIZE;
+    *OutUsableLength = *OutBackupOffset;
+}
+
+static BOOLEAN IsValidDiskHeader(
+    _In_ const SENTRYONE_DISK_HEADER* Hdr,
+    _In_ ULONGLONG MaxUsableLength
+)
+{
+    if (Hdr->Magic != SENTRYONE_HEADER_MAGIC ||
+        Hdr->Version != SENTRYONE_HEADER_VER ||
+        Hdr->Reserved0 != 0 ||
+        Hdr->KdfIterations == 0 ||
+        Hdr->KdfIterations > SENTRYONE_MAX_PBKDF2_ITERATIONS ||
+        (Hdr->HeaderFlags & SENTRYONE_HDR_FLAG_ENCRYPTED) == 0 ||
+        Hdr->UsableLength == 0 ||
+        Hdr->UsableLength > MaxUsableLength ||
+        (Hdr->UsableLength % SENTRYONE_SECTOR_SIZE) != 0) {
+        return FALSE;
+    }
+
+    return Hdr->HeaderChecksum == ComputeHeaderChecksum(Hdr);
+}
+
+NTSTATUS SyncQueryLowerVolumeLength(
+    _In_ PDEVICE_OBJECT LowerDevice,
+    _Out_ PULONGLONG OutPhysicalLength
+)
+{
+    *OutPhysicalLength = 0;
+
+    KEVENT event;
+    IO_STATUS_BLOCK iosb = { 0 };
+    GET_LENGTH_INFORMATION lenInfo = { 0 };
+
+    KeInitializeEvent(&event, NotificationEvent, FALSE);
+
+    PIRP irp = IoBuildDeviceIoControlRequest(
+        IOCTL_DISK_GET_LENGTH_INFO,
+        LowerDevice,
+        NULL,
+        0,
+        &lenInfo,
+        sizeof(lenInfo),
+        FALSE,
+        &event,
+        &iosb
+    );
+    if (irp == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    NTSTATUS status = IoCallDriver(LowerDevice, irp);
+    if (status == STATUS_PENDING) {
+        KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
+        status = iosb.Status;
+    }
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    if (iosb.Information < sizeof(GET_LENGTH_INFORMATION) || lenInfo.Length.QuadPart <= 0) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    *OutPhysicalLength = (ULONGLONG)lenInfo.Length.QuadPart;
+    return STATUS_SUCCESS;
+}
+
  VOID ProbeOnDiskHeader(_In_ PVOLUME_FILTER_EXTENSION VolExt)
 {
     KIRQL oldIrql;
@@ -36,35 +125,78 @@
         return;
     }
 
+    ULONGLONG physicalLength = 0;
+    NTSTATUS lenStatus = SyncQueryLowerVolumeLength(VolExt->LowerDeviceObject, &physicalLength);
+    if (!NT_SUCCESS(lenStatus) || physicalLength < SENTRYONE_MIN_VOLUME_SIZE) {
+        return;
+    }
+
+    ULONGLONG maxUsable = 0;
+    ULONGLONG backupOffset = 0;
+    ULONGLONG primaryOffset = 0;
+    ComputeTailLayout(physicalLength, &maxUsable, &backupOffset, &primaryOffset);
+
     PSENTRYONE_DISK_HEADER hdr = (PSENTRYONE_DISK_HEADER)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, SENTRYONE_HEADER_SIZE, SENTRYONE_POOL_TAG);
     if (hdr == NULL) {
         return;
     }
 
+    BOOLEAN valid = FALSE;
+    BOOLEAN fromBackup = FALSE;
+
+    // 1. Probe primary tail header at tailBase - 4KB
     NTSTATUS status = SyncLowerVolumeIo(
         VolExt->LowerDeviceObject,
         IRP_MJ_READ,
         hdr,
         SENTRYONE_HEADER_SIZE,
-        0
+        primaryOffset
     );
+    if (NT_SUCCESS(status) && IsValidDiskHeader(hdr, maxUsable)) {
+        valid = TRUE;
+    }
+    else {
+        // 2. Fallback to backup tail header at tailBase - 8KB
+        RtlZeroMemory(hdr, SENTRYONE_HEADER_SIZE);
+        status = SyncLowerVolumeIo(
+            VolExt->LowerDeviceObject,
+            IRP_MJ_READ,
+            hdr,
+            SENTRYONE_HEADER_SIZE,
+            backupOffset
+        );
+        if (NT_SUCCESS(status) && IsValidDiskHeader(hdr, maxUsable)) {
+            valid = TRUE;
+            fromBackup = TRUE;
+        }
+    }
 
-    if (!NT_SUCCESS(status)) {
+    if (!NT_SUCCESS(status) && !valid) {
         KdPrint(("SentryOne: ProbeOnDiskHeader failed on %ws (status=0x%08X)\n",
             VolExt->DeviceName, status));
         ExFreePoolWithTag(hdr, SENTRYONE_POOL_TAG);
         return;
     }
 
+    // Self-heal primary tail header from valid backup copy
+    if (valid && fromBackup) {
+        SyncLowerVolumeIo(
+            VolExt->LowerDeviceObject,
+            IRP_MJ_WRITE,
+            hdr,
+            SENTRYONE_HEADER_SIZE,
+            primaryOffset
+        );
+    }
+
     BOOLEAN detectedLocked = FALSE;
     KeAcquireSpinLock(&VolExt->StateLock, &oldIrql);
     if (!VolExt->HeaderProbed && !VolExt->TransitionInProgress && VolExt->State == SentryOneStateUnprotected) {
         VolExt->HeaderProbed = TRUE;
-        if (hdr->Magic == SENTRYONE_HEADER_MAGIC &&
-            hdr->Version == SENTRYONE_HEADER_VER &&
-            hdr->KdfIterations > 0 &&
-            hdr->KdfIterations <= SENTRYONE_MAX_PBKDF2_ITERATIONS) {
+        VolExt->PhysicalLength = physicalLength;
+        if (valid) {
+            VolExt->UsableLength = hdr->UsableLength;
             VolExt->KdfIterations = hdr->KdfIterations;
             RtlCopyMemory(VolExt->KeySalt, hdr->Salt, SENTRYONE_SALT_SIZE);
             RtlCopyMemory(VolExt->KeyVerifier, hdr->KeyVerifier, SENTRYONE_KEY_VERIFIER_SIZE);
@@ -77,8 +209,8 @@
     KeReleaseSpinLock(&VolExt->StateLock, oldIrql);
 
     if (detectedLocked) {
-        KdPrint(("SentryOne: Detected protected volume %ws (VolId=%lu) -> LOCKED\n",
-            VolExt->DeviceName, VolExt->VolumeId));
+        KdPrint(("SentryOne: Detected protected volume %ws (VolId=%lu, backup=%d) -> LOCKED\n",
+            VolExt->DeviceName, VolExt->VolumeId, fromBackup));
     }
 
     RtlSecureZeroMemory(hdr, SENTRYONE_HEADER_SIZE);

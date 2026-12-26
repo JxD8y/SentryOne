@@ -1,25 +1,28 @@
 #include "DiskIO.h"
 #include "Ioctl.h"
+#include "Helper.h"
 
 static BOOLEAN IsValidProtectedIoRange(
     _In_ LARGE_INTEGER ByteOffset,
-    _In_ ULONG Length
+    _In_ ULONG Length,
+    _In_ ULONGLONG UsableLength
 )
 {
-    if (ByteOffset.QuadPart < 0) {
+    if (ByteOffset.QuadPart < 0 || UsableLength == 0) {
         return FALSE;
     }
 
     ULONGLONG offset = (ULONGLONG)ByteOffset.QuadPart;
-    if (offset > (ULONGLONG)MAXLONGLONG - SENTRYONE_HEADER_SIZE) {
-        return FALSE;
-    }
-
-    if ((ULONGLONG)Length > (ULONGLONG)MAXLONGLONG - SENTRYONE_HEADER_SIZE - offset) {
-        return FALSE;
-    }
-
     if ((offset % SENTRYONE_SECTOR_SIZE) != 0 || (Length % SENTRYONE_SECTOR_SIZE) != 0) {
+        return FALSE;
+    }
+
+    if (offset > (ULONGLONG)MAXLONGLONG || (ULONGLONG)Length > (ULONGLONG)MAXLONGLONG - offset) {
+        return FALSE;
+    }
+
+    // Never allow reads/writes into the reserved dual tail headers [UsableLength, PhysicalLength)
+    if (offset > UsableLength || (ULONGLONG)Length > UsableLength - offset) {
         return FALSE;
     }
 
@@ -105,7 +108,8 @@ NTSTATUS DispatchRead(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 
     SENTRYONE_VOLUME_STATE state;
     BOOLEAN transitioning = FALSE;
-    PSENTRYONE_CRYPTO_KEY keyCtx = AcquireVolumeCryptoKey(volExt, &state, &transitioning);
+    ULONGLONG usableLength = 0;
+    PSENTRYONE_CRYPTO_KEY keyCtx = AcquireVolumeCryptoKey(volExt, &state, &transitioning, &usableLength);
 
     if (transitioning) {
         ReleaseCryptoKey(keyCtx);
@@ -136,7 +140,7 @@ NTSTATUS DispatchRead(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
     }
 
     if (keyCtx == NULL || Irp->MdlAddress == NULL ||
-        !IsValidProtectedIoRange(irpSp->Parameters.Read.ByteOffset, readLen)) {
+        !IsValidProtectedIoRange(irpSp->Parameters.Read.ByteOffset, readLen, usableLength)) {
         ReleaseCryptoKey(keyCtx);
         NTSTATUS failStatus = (keyCtx == NULL) ? STATUS_ACCESS_DENIED : STATUS_INVALID_PARAMETER;
         Irp->IoStatus.Status = failStatus;
@@ -158,11 +162,8 @@ NTSTATUS DispatchRead(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
     }
     ctx->CryptoKey = keyCtx;
 
-    // PROTECTED_UNLOCKED: Shift physical read offset past the 4KB header
+    // PROTECTED_UNLOCKED: Logical offset == physical offset (headers live in reserved tail)
     IoCopyCurrentIrpStackLocationToNext(Irp);
-    PIO_STACK_LOCATION nextSp = IoGetNextIrpStackLocation(Irp);
-    nextSp->Parameters.Read.ByteOffset.QuadPart += SENTRYONE_HEADER_SIZE;
-
     IoSetCompletionRoutine(Irp, ReadCompletionRoutine, ctx, TRUE, TRUE, TRUE);
     return IoCallDriver(volExt->LowerDeviceObject, Irp);
 }
@@ -215,7 +216,8 @@ NTSTATUS DispatchWrite(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 
     SENTRYONE_VOLUME_STATE state;
     BOOLEAN transitioning = FALSE;
-    PSENTRYONE_CRYPTO_KEY keyCtx = AcquireVolumeCryptoKey(volExt, &state, &transitioning);
+    ULONGLONG usableLength = 0;
+    PSENTRYONE_CRYPTO_KEY keyCtx = AcquireVolumeCryptoKey(volExt, &state, &transitioning, &usableLength);
 
     if (transitioning) {
         ReleaseCryptoKey(keyCtx);
@@ -246,7 +248,7 @@ NTSTATUS DispatchWrite(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 
     if (keyCtx == NULL || Irp->MdlAddress == NULL ||
         MmGetMdlByteCount(Irp->MdlAddress) < writeLen ||
-        !IsValidProtectedIoRange(irpSp->Parameters.Write.ByteOffset, writeLen)) {
+        !IsValidProtectedIoRange(irpSp->Parameters.Write.ByteOffset, writeLen, usableLength)) {
         ReleaseCryptoKey(keyCtx);
         NTSTATUS failStatus = (keyCtx == NULL) ? STATUS_ACCESS_DENIED : STATUS_INVALID_PARAMETER;
         Irp->IoStatus.Status = failStatus;
@@ -318,11 +320,8 @@ NTSTATUS DispatchWrite(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
     ctx->ShadowBuffer = shadowBuf;
     Irp->MdlAddress = shadowMdl;
 
-    // Shift physical write offset past the 4KB header
+    // Logical offset == physical offset (headers live in reserved tail)
     IoCopyCurrentIrpStackLocationToNext(Irp);
-    PIO_STACK_LOCATION nextSp = IoGetNextIrpStackLocation(Irp);
-    nextSp->Parameters.Write.ByteOffset.QuadPart += SENTRYONE_HEADER_SIZE;
-
     IoSetCompletionRoutine(Irp, WriteCompletionRoutine, ctx, TRUE, TRUE, TRUE);
     return IoCallDriver(volExt->LowerDeviceObject, Irp);
 }
@@ -330,11 +329,23 @@ NTSTATUS DispatchWrite(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 NTSTATUS WriteOnDiskHeader(
     _In_ PVOLUME_FILTER_EXTENSION VolExt,
     _In_ BOOLEAN WriteValidHeader,
+    _In_ ULONGLONG PhysicalLength,
+    _In_ ULONGLONG UsableLength,
+    _In_ ULONG HeaderFlags,
     _In_ ULONG KdfIterations,
     _In_reads_bytes_opt_(SENTRYONE_SALT_SIZE) const UCHAR* Salt,
     _In_reads_bytes_opt_(SENTRYONE_KEY_VERIFIER_SIZE) const UCHAR* KeyVerifier
 )
 {
+    if (PhysicalLength < SENTRYONE_MIN_VOLUME_SIZE) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    ULONGLONG maxUsable = 0;
+    ULONGLONG backupOffset = 0;
+    ULONGLONG primaryOffset = 0;
+    ComputeTailLayout(PhysicalLength, &maxUsable, &backupOffset, &primaryOffset);
+
     PSENTRYONE_DISK_HEADER hdr = (PSENTRYONE_DISK_HEADER)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, SENTRYONE_HEADER_SIZE, SENTRYONE_POOL_TAG);
     if (hdr == NULL) {
@@ -343,34 +354,120 @@ NTSTATUS WriteOnDiskHeader(
 
     RtlZeroMemory(hdr, SENTRYONE_HEADER_SIZE);
     if (WriteValidHeader) {
-        if (Salt == NULL || KeyVerifier == NULL || KdfIterations == 0) {
+        if (Salt == NULL || KeyVerifier == NULL || KdfIterations == 0 ||
+            UsableLength == 0 || UsableLength > maxUsable ||
+            (UsableLength % SENTRYONE_SECTOR_SIZE) != 0) {
             ExFreePoolWithTag(hdr, SENTRYONE_POOL_TAG);
             return STATUS_INVALID_PARAMETER;
         }
         hdr->Magic = SENTRYONE_HEADER_MAGIC;
         hdr->Version = SENTRYONE_HEADER_VER;
         hdr->KdfIterations = KdfIterations;
+        hdr->HeaderFlags = HeaderFlags;
+        hdr->Reserved0 = 0;
+        hdr->UsableLength = UsableLength;
         RtlCopyMemory(hdr->Salt, Salt, SENTRYONE_SALT_SIZE);
         RtlCopyMemory(hdr->KeyVerifier, KeyVerifier, SENTRYONE_KEY_VERIFIER_SIZE);
+        hdr->HeaderChecksum = ComputeHeaderChecksum(hdr);
     }
 
+    // Write backup header first, then primary header so an interrupted write leaves one consistent copy
     NTSTATUS status = SyncLowerVolumeIo(
         VolExt->LowerDeviceObject,
         IRP_MJ_WRITE,
         hdr,
         SENTRYONE_HEADER_SIZE,
-        0
+        backupOffset
     );
+    if (NT_SUCCESS(status)) {
+        status = SyncLowerVolumeIo(
+            VolExt->LowerDeviceObject,
+            IRP_MJ_WRITE,
+            hdr,
+            SENTRYONE_HEADER_SIZE,
+            primaryOffset
+        );
+    }
 
     RtlSecureZeroMemory(hdr, SENTRYONE_HEADER_SIZE);
     ExFreePoolWithTag(hdr, SENTRYONE_POOL_TAG);
     return status;
 }
 
+NTSTATUS TransformVolumeInPlace(
+    _In_ PVOLUME_FILTER_EXTENSION VolExt,
+    _In_ PSENTRYONE_CRYPTO_KEY KeyCtx,
+    _In_ ULONGLONG UsableLength,
+    _In_ BOOLEAN Encrypt,
+    _Out_ PULONGLONG OutBytesTransformed
+)
+{
+    *OutBytesTransformed = 0;
+
+    if (KeyCtx == NULL || (UsableLength % SENTRYONE_SECTOR_SIZE) != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (UsableLength == 0) {
+        return STATUS_SUCCESS;
+    }
+
+    ULONG bufSize = SENTRYONE_TRANSFORM_CHUNK_SIZE;
+    PUCHAR buf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, bufSize, SENTRYONE_POOL_TAG);
+    if (buf == NULL) {
+        bufSize = SENTRYONE_HEADER_SIZE;
+        buf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, bufSize, SENTRYONE_POOL_TAG);
+        if (buf == NULL) {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+
+    NTSTATUS status = STATUS_SUCCESS;
+    ULONGLONG offset = 0;
+    while (offset < UsableLength) {
+        ULONGLONG remaining = UsableLength - offset;
+        ULONG chunkLen = (remaining < (ULONGLONG)bufSize) ? (ULONG)remaining : bufSize;
+
+        status = SyncLowerVolumeIo(
+            VolExt->LowerDeviceObject,
+            IRP_MJ_READ,
+            buf,
+            chunkLen,
+            offset
+        );
+        if (!NT_SUCCESS(status)) {
+            break;
+        }
+
+        status = XtsTransformBuffer(KeyCtx, buf, chunkLen, offset, Encrypt);
+        if (!NT_SUCCESS(status)) {
+            break;
+        }
+
+        status = SyncLowerVolumeIo(
+            VolExt->LowerDeviceObject,
+            IRP_MJ_WRITE,
+            buf,
+            chunkLen,
+            offset
+        );
+        if (!NT_SUCCESS(status)) {
+            break;
+        }
+
+        offset += chunkLen;
+        *OutBytesTransformed = offset;
+    }
+
+    RtlSecureZeroMemory(buf, bufSize);
+    ExFreePoolWithTag(buf, SENTRYONE_POOL_TAG);
+    return status;
+}
+
 PSENTRYONE_CRYPTO_KEY AcquireVolumeCryptoKey(
     _In_ PVOLUME_FILTER_EXTENSION VolExt,
     _Out_ SENTRYONE_VOLUME_STATE* OutState,
-    _Out_ BOOLEAN* OutTransitioning
+    _Out_ BOOLEAN* OutTransitioning,
+    _Out_ PULONGLONG OutUsableLength
 )
 {
     KIRQL oldIrql;
@@ -379,6 +476,7 @@ PSENTRYONE_CRYPTO_KEY AcquireVolumeCryptoKey(
     KeAcquireSpinLock(&VolExt->StateLock, &oldIrql);
     *OutState = VolExt->State;
     *OutTransitioning = VolExt->TransitionInProgress;
+    *OutUsableLength = VolExt->UsableLength;
 
     if (!VolExt->TransitionInProgress &&
         VolExt->State == SentryOneStateProtectedUnlocked &&

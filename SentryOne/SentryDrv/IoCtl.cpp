@@ -278,8 +278,19 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                 UCHAR xtsKey[SENTRYONE_XTS_KEY_SIZE];
                 UCHAR verifier[SENTRYONE_KEY_VERIFIER_SIZE];
                 PSENTRYONE_CRYPTO_KEY newKeyCtx = NULL;
+                ULONGLONG physicalLength = 0;
+                ULONGLONG usableLength = 0;
+                ULONGLONG backupOffset = 0;
+                ULONGLONG primaryOffset = 0;
 
-                status = GenerateRandomBytes(salt, sizeof(salt));
+                status = SyncQueryLowerVolumeLength(v->LowerDeviceObject, &physicalLength);
+                if (NT_SUCCESS(status) && physicalLength < SENTRYONE_MIN_VOLUME_SIZE) {
+                    status = STATUS_INVALID_DEVICE_STATE;
+                }
+                if (NT_SUCCESS(status)) {
+                    ComputeTailLayout(physicalLength, &usableLength, &backupOffset, &primaryOffset);
+                    status = GenerateRandomBytes(salt, sizeof(salt));
+                }
                 if (NT_SUCCESS(status)) {
                     status = DeriveVolumeKeyAndVerifier(
                         passphrase, passphraseLen,
@@ -292,14 +303,40 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                     status = CreateCryptoKeyContext(v->SelfDeviceObject, xtsKey, &newKeyCtx);
                 }
                 if (NT_SUCCESS(status)) {
-                    // Write persistent 4KB header with salt + verifier at PASSIVE_LEVEL
-                    status = WriteOnDiskHeader(v, TRUE, SENTRYONE_PBKDF2_ITERATIONS, salt, verifier);
+                    // Encrypt existing plaintext sectors [0, usableLength) in-place (zero offset shift).
+                    // If any chunk fails, roll back [0, transformed) so the filesystem is never left half-encrypted.
+                    ULONGLONG transformed = 0;
+                    status = TransformVolumeInPlace(v, newKeyCtx, usableLength, TRUE, &transformed);
+                    if (!NT_SUCCESS(status) && transformed > 0) {
+                        ULONGLONG rolledBack = 0;
+                        TransformVolumeInPlace(v, newKeyCtx, transformed, FALSE, &rolledBack);
+                    }
+                }
+                if (NT_SUCCESS(status)) {
+                    // Write dual checksummed tail headers (backup then primary) only after full encryption succeeds
+                    status = WriteOnDiskHeader(
+                        v,
+                        TRUE,
+                        physicalLength,
+                        usableLength,
+                        SENTRYONE_HDR_FLAG_ENCRYPTED,
+                        SENTRYONE_PBKDF2_ITERATIONS,
+                        salt,
+                        verifier
+                    );
+                    if (!NT_SUCCESS(status)) {
+                        // Roll back encryption if header persistence failed
+                        ULONGLONG rolledBack = 0;
+                        TransformVolumeInPlace(v, newKeyCtx, usableLength, FALSE, &rolledBack);
+                    }
                 }
 
                 KeAcquireSpinLock(&v->StateLock, &oldIrql);
                 if (NT_SUCCESS(status)) {
                     v->CryptoKey = newKeyCtx;
                     newKeyCtx = NULL;
+                    v->PhysicalLength = physicalLength;
+                    v->UsableLength = usableLength;
                     v->KdfIterations = SENTRYONE_PBKDF2_ITERATIONS;
                     RtlCopyMemory(v->KeySalt, salt, SENTRYONE_SALT_SIZE);
                     RtlCopyMemory(v->KeyVerifier, verifier, SENTRYONE_KEY_VERIFIER_SIZE);
@@ -466,8 +503,11 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 
         KIRQL oldIrql;
         BOOLEAN transitionStarted = FALSE;
+        PSENTRYONE_CRYPTO_KEY activeKey = NULL;
+        ULONGLONG physicalLength = 0;
+        ULONGLONG usableLength = 0;
 
-        // Validate state and claim exclusive transition ownership BEFORE wiping disk header
+        // Validate state and claim exclusive transition ownership BEFORE decrypting volume
         KeAcquireSpinLock(&v->StateLock, &oldIrql);
         if (v->State != SentryOneStateProtectedUnlocked) {
             status = STATUS_INVALID_DEVICE_STATE;
@@ -475,15 +515,53 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
         else if (v->TransitionInProgress) {
             status = STATUS_DEVICE_BUSY;
         }
+        else if (v->CryptoKey == NULL || !v->HasKey) {
+            status = STATUS_ACCESS_DENIED;
+        }
         else {
             v->TransitionInProgress = TRUE;
+            activeKey = v->CryptoKey;
+            ReferenceCryptoKey(activeKey);
+            physicalLength = v->PhysicalLength;
+            usableLength = v->UsableLength;
             transitionStarted = TRUE;
         }
         KeReleaseSpinLock(&v->StateLock, oldIrql);
 
         if (transitionStarted) {
-            // Wipe the on-disk header at PASSIVE_LEVEL
-            status = WriteOnDiskHeader(v, FALSE, 0, NULL, NULL);
+            if (physicalLength < SENTRYONE_MIN_VOLUME_SIZE) {
+                status = SyncQueryLowerVolumeLength(v->LowerDeviceObject, &physicalLength);
+            }
+            else {
+                status = STATUS_SUCCESS;
+            }
+
+            if (NT_SUCCESS(status) && usableLength == 0) {
+                ULONGLONG backupOffset = 0;
+                ULONGLONG primaryOffset = 0;
+                ComputeTailLayout(physicalLength, &usableLength, &backupOffset, &primaryOffset);
+            }
+
+            // Decrypt [0, usableLength) in-place first; roll back to ciphertext on failure
+            if (NT_SUCCESS(status)) {
+                ULONGLONG transformed = 0;
+                status = TransformVolumeInPlace(v, activeKey, usableLength, FALSE, &transformed);
+                if (!NT_SUCCESS(status) && transformed > 0) {
+                    ULONGLONG rolledBack = 0;
+                    TransformVolumeInPlace(v, activeKey, transformed, TRUE, &rolledBack);
+                }
+            }
+
+            // Wipe both tail headers once plaintext is safely restored
+            if (NT_SUCCESS(status)) {
+                status = WriteOnDiskHeader(v, FALSE, physicalLength, 0, 0, 0, NULL, NULL);
+                if (!NT_SUCCESS(status)) {
+                    ULONGLONG rolledBack = 0;
+                    TransformVolumeInPlace(v, activeKey, usableLength, TRUE, &rolledBack);
+                }
+            }
+
+            ReleaseCryptoKey(activeKey);
 
             PSENTRYONE_CRYPTO_KEY oldKey = NULL;
             KeAcquireSpinLock(&v->StateLock, &oldIrql);
@@ -492,6 +570,7 @@ NTSTATUS DispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
                 v->CryptoKey = NULL;
                 v->HasKey = FALSE;
                 v->KdfIterations = 0;
+                v->UsableLength = 0;
                 RtlSecureZeroMemory(v->KeySalt, sizeof(v->KeySalt));
                 RtlSecureZeroMemory(v->KeyVerifier, sizeof(v->KeyVerifier));
                 v->State = SentryOneStateUnprotected;
@@ -622,28 +701,46 @@ NTSTATUS VolumeLengthCompletionRoutine(
         ULONG ioctl = irpSp->Parameters.DeviceIoControl.IoControlCode;
         ULONG_PTR info = Irp->IoStatus.Information;
 
+        KIRQL oldIrql;
+        ULONGLONG usableLen = 0;
+        KeAcquireSpinLock(&volExt->StateLock, &oldIrql);
+        usableLen = volExt->UsableLength;
+        KeReleaseSpinLock(&volExt->StateLock, oldIrql);
+
         if (ioctl == IOCTL_DISK_GET_LENGTH_INFO && info >= sizeof(GET_LENGTH_INFORMATION)) {
             PGET_LENGTH_INFORMATION lenInfo = (PGET_LENGTH_INFORMATION)Irp->AssociatedIrp.SystemBuffer;
-            if (lenInfo->Length.QuadPart > SENTRYONE_HEADER_SIZE) {
-                lenInfo->Length.QuadPart -= SENTRYONE_HEADER_SIZE;
+            if (usableLen > 0 && (ULONGLONG)lenInfo->Length.QuadPart > usableLen) {
+                lenInfo->Length.QuadPart = (LONGLONG)usableLen;
+            }
+            else if (lenInfo->Length.QuadPart > SENTRYONE_RESERVED_TAIL) {
+                lenInfo->Length.QuadPart -= SENTRYONE_RESERVED_TAIL;
             }
         }
         else if (ioctl == IOCTL_DISK_GET_PARTITION_INFO_EX && info >= sizeof(PARTITION_INFORMATION_EX)) {
             PPARTITION_INFORMATION_EX partInfo = (PPARTITION_INFORMATION_EX)Irp->AssociatedIrp.SystemBuffer;
-            if (partInfo->PartitionLength.QuadPart > SENTRYONE_HEADER_SIZE) {
-                partInfo->PartitionLength.QuadPart -= SENTRYONE_HEADER_SIZE;
+            if (usableLen > 0 && (ULONGLONG)partInfo->PartitionLength.QuadPart > usableLen) {
+                partInfo->PartitionLength.QuadPart = (LONGLONG)usableLen;
+            }
+            else if (partInfo->PartitionLength.QuadPart > SENTRYONE_RESERVED_TAIL) {
+                partInfo->PartitionLength.QuadPart -= SENTRYONE_RESERVED_TAIL;
             }
         }
         else if (ioctl == IOCTL_DISK_GET_PARTITION_INFO && info >= sizeof(PARTITION_INFORMATION)) {
             PPARTITION_INFORMATION partInfo = (PPARTITION_INFORMATION)Irp->AssociatedIrp.SystemBuffer;
-            if (partInfo->PartitionLength.QuadPart > SENTRYONE_HEADER_SIZE) {
-                partInfo->PartitionLength.QuadPart -= SENTRYONE_HEADER_SIZE;
+            if (usableLen > 0 && (ULONGLONG)partInfo->PartitionLength.QuadPart > usableLen) {
+                partInfo->PartitionLength.QuadPart = (LONGLONG)usableLen;
+            }
+            else if (partInfo->PartitionLength.QuadPart > SENTRYONE_RESERVED_TAIL) {
+                partInfo->PartitionLength.QuadPart -= SENTRYONE_RESERVED_TAIL;
             }
         }
         else if (ioctl == IOCTL_DISK_GET_DRIVE_GEOMETRY_EX && info >= FIELD_OFFSET(DISK_GEOMETRY_EX, Data)) {
             PDISK_GEOMETRY_EX geomEx = (PDISK_GEOMETRY_EX)Irp->AssociatedIrp.SystemBuffer;
-            if (geomEx->DiskSize.QuadPart > SENTRYONE_HEADER_SIZE) {
-                geomEx->DiskSize.QuadPart -= SENTRYONE_HEADER_SIZE;
+            if (usableLen > 0 && (ULONGLONG)geomEx->DiskSize.QuadPart > usableLen) {
+                geomEx->DiskSize.QuadPart = (LONGLONG)usableLen;
+            }
+            else if (geomEx->DiskSize.QuadPart > SENTRYONE_RESERVED_TAIL) {
+                geomEx->DiskSize.QuadPart -= SENTRYONE_RESERVED_TAIL;
             }
         }
     }

@@ -252,9 +252,9 @@ static void UpdateDriverInstallStatus()
         g_App.DriverStatus = DriverInstallStatus::NotInstalled;
 }
 
-static bool FindSentryDrvInfPath(std::wstring& outInfPath)
+static bool GetExeDirectory(std::wstring& outDir)
 {
-    outInfPath.clear();
+    outDir.clear();
     WCHAR exePath[MAX_PATH + 1] = {};
     DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
     if (len == 0 || len >= MAX_PATH)
@@ -264,8 +264,17 @@ static bool FindSentryDrvInfPath(std::wstring& outInfPath)
     if (!slash)
         return false;
     *(slash + 1) = L'\0';
+    outDir = exePath;
+    return true;
+}
 
-    std::wstring baseDir = exePath;
+static bool FindSentryDrvInfPath(std::wstring& outInfPath)
+{
+    outInfPath.clear();
+    std::wstring baseDir;
+    if (!GetExeDirectory(baseDir))
+        return false;
+
     const std::wstring candidates[] = {
         baseDir + L"SentryDrv.inf",
         baseDir + L"SentryDrv\\SentryDrv.inf",
@@ -289,7 +298,130 @@ static bool FindSentryDrvInfPath(std::wstring& outInfPath)
     return false;
 }
 
-static bool InstallDriverViaInf(HWND hwndParent)
+static bool FindSentryDrvSysPath(const std::wstring& infDir, std::wstring& outSysPath)
+{
+    outSysPath.clear();
+    std::wstring exeDir;
+    if (GetExeDirectory(exeDir))
+    {
+        std::wstring besideExe = exeDir + L"SentryDrv.sys";
+        DWORD attrs = GetFileAttributesW(besideExe.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY))
+        {
+            outSysPath = besideExe;
+            return true;
+        }
+    }
+
+    std::wstring besideInf = infDir + L"\\SentryDrv.sys";
+    DWORD attrs = GetFileAttributesW(besideInf.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY))
+    {
+        outSysPath = besideInf;
+        return true;
+    }
+    return false;
+}
+
+static bool ReplaceDriverBinary(const std::wstring& srcSysPath, std::string& outError)
+{
+    outError.clear();
+    WCHAR sysDir[MAX_PATH + 1] = {};
+    DWORD len = GetSystemDirectoryW(sysDir, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH)
+    {
+        outError = "Failed to query System32 directory: " + SentryClient::FormatWin32Error(GetLastError());
+        return false;
+    }
+
+    std::wstring driversDir = sysDir;
+    if (driversDir.back() != L'\\')
+        driversDir += L'\\';
+    driversDir += L"drivers\\";
+
+    std::wstring dstSysPath = driversDir + L"SentryDrv.sys";
+    if (CopyFileW(srcSysPath.c_str(), dstSysPath.c_str(), FALSE))
+        return true;
+
+    DWORD copyErr = GetLastError();
+    if (copyErr != ERROR_SHARING_VIOLATION &&
+        copyErr != ERROR_ACCESS_DENIED &&
+        copyErr != ERROR_USER_MAPPED_FILE)
+    {
+        outError = "Failed to copy SentryDrv.sys: " + SentryClient::FormatWin32Error(copyErr);
+        return false;
+    }
+
+    // Driver is currently loaded: rename aside, copy new binary, and delete old on reboot.
+    std::wstring oldSysPath = driversDir + L"SentryDrv.sys.old";
+    if (MoveFileExW(dstSysPath.c_str(), oldSysPath.c_str(), MOVEFILE_REPLACE_EXISTING))
+    {
+        if (CopyFileW(srcSysPath.c_str(), dstSysPath.c_str(), FALSE))
+        {
+            MoveFileExW(oldSysPath.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+            return true;
+        }
+        DWORD retryErr = GetLastError();
+        // Roll back so System32\drivers\SentryDrv.sys is never left missing
+        MoveFileExW(oldSysPath.c_str(), dstSysPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+        outError = "Failed to replace SentryDrv.sys: " + SentryClient::FormatWin32Error(retryErr);
+        return false;
+    }
+
+    // Final fallback: stage beside target and schedule replacement on next boot
+    std::wstring pendingSysPath = driversDir + L"SentryDrv.sys.pending";
+    if (!CopyFileW(srcSysPath.c_str(), pendingSysPath.c_str(), FALSE))
+    {
+        outError = "Failed to stage new SentryDrv.sys: " + SentryClient::FormatWin32Error(GetLastError());
+        return false;
+    }
+    if (!MoveFileExW(pendingSysPath.c_str(), dstSysPath.c_str(), MOVEFILE_DELAY_UNTIL_REBOOT | MOVEFILE_REPLACE_EXISTING))
+    {
+        DWORD schedErr = GetLastError();
+        DeleteFileW(pendingSysPath.c_str());
+        outError = "Failed to schedule SentryDrv.sys replacement on reboot: " + SentryClient::FormatWin32Error(schedErr);
+        return false;
+    }
+    return true;
+}
+
+static bool PromptRestartNowOrLater(HWND hwndParent, bool isReinstall)
+{
+    LPCWSTR text = isReinstall
+        ? L"SentryDrv has been reinstalled.\n\nA Windows restart is required to load the new driver.\n\nRestart now? (Yes = Restart Now, No = Restart Later)"
+        : L"SentryDrv has been installed.\n\nA Windows restart is required to load the driver.\n\nRestart now? (Yes = Restart Now, No = Restart Later)";
+
+    if (MessageBoxW(hwndParent, text, L"SentryOne — Restart Required", MB_YESNO | MB_ICONQUESTION) != IDYES)
+        return false;
+
+    HANDLE hToken = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hToken))
+    {
+        TOKEN_PRIVILEGES tp = {};
+        if (LookupPrivilegeValueW(nullptr, SE_SHUTDOWN_NAME, &tp.Privileges[0].Luid))
+        {
+            tp.PrivilegeCount = 1;
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            AdjustTokenPrivileges(hToken, FALSE, &tp, 0, nullptr, nullptr);
+        }
+        CloseHandle(hToken);
+    }
+
+    if (!ExitWindowsEx(EWX_REBOOT, SHTDN_REASON_MAJOR_SOFTWARE | SHTDN_REASON_MINOR_INSTALLATION))
+    {
+        g_App.StatusMessage = "Could not restart automatically: " + SentryClient::FormatWin32Error(GetLastError()) +
+                              " Please restart Windows manually.";
+        g_App.StatusIsError = true;
+        g_App.StatusIsSuccess = false;
+        AddLog("[ERR] " + g_App.StatusMessage);
+        return false;
+    }
+
+    g_App.ShouldQuit = true;
+    return true;
+}
+
+static bool InstallDriverViaInf(HWND hwndParent, bool forceReinstall = false)
 {
     std::wstring infPath;
     if (!FindSentryDrvInfPath(infPath))
@@ -303,13 +435,13 @@ static bool InstallDriverViaInf(HWND hwndParent)
 
     size_t sep = infPath.find_last_of(L"\\/");
     std::wstring infDir = (sep != std::wstring::npos) ? infPath.substr(0, sep) : L"";
-    std::wstring sysPath = infDir + L"\\SentryDrv.sys";
-    if (GetFileAttributesW(sysPath.c_str()) == INVALID_FILE_ATTRIBUTES)
+    std::wstring sysPath;
+    if (!FindSentryDrvSysPath(infDir, sysPath))
     {
-        g_App.StatusMessage = "SentryDrv.sys not found next to SentryDrv.inf — aborting to protect boot configuration.";
+        g_App.StatusMessage = "SentryDrv.sys not found beside SentryGui.exe or SentryDrv.inf — aborting to protect boot configuration.";
         g_App.StatusIsError = true;
         g_App.StatusIsSuccess = false;
-        AddLog("[ERR] Missing " + WideToUtf8(sysPath));
+        AddLog("[ERR] " + g_App.StatusMessage);
         return false;
     }
 
@@ -339,28 +471,13 @@ static bool InstallDriverViaInf(HWND hwndParent)
 
     // Install safely in order: Files -> Service -> UpperFilters registry entry
     // so a failure cannot leave Volume UpperFilters referencing a missing driver.
-    PVOID queueCtx = SetupInitDefaultQueueCallbackEx(hwndParent, reinterpret_cast<HWND>(INVALID_HANDLE_VALUE), 0, 0, nullptr);
-    BOOL filesOk = SetupInstallFromInfSectionW(
-        hwndParent,
-        hInf,
-        installSection,
-        SPINST_FILES,
-        nullptr,
-        infDir.c_str(),
-        SP_COPY_NEWER | SP_COPY_IN_USE_TRY_RENAME,
-        SetupDefaultQueueCallbackW,
-        queueCtx,
-        nullptr,
-        nullptr
-    );
-    DWORD filesErr = filesOk ? ERROR_SUCCESS : GetLastError();
-    if (queueCtx)
-        SetupTermDefaultQueueCallback(queueCtx);
-
-    if (!filesOk)
+    // Force-replace directly from the located SentryDrv.sys (preferring beside SentryGui.exe)
+    // so reinstalls never get skipped by SP_COPY_NEWER on matching versions/timestamps.
+    std::string copyErr;
+    if (!ReplaceDriverBinary(sysPath, copyErr))
     {
         SetupCloseInfFile(hInf);
-        g_App.StatusMessage = "Failed to copy SentryDrv.sys: " + SentryClient::FormatWin32Error(filesErr);
+        g_App.StatusMessage = copyErr;
         g_App.StatusIsError = true;
         g_App.StatusIsSuccess = false;
         AddLog("[ERR] " + g_App.StatusMessage);
@@ -403,10 +520,14 @@ static bool InstallDriverViaInf(HWND hwndParent)
     SetupCloseInfFile(hInf);
     UpdateDriverInstallStatus();
 
-    g_App.StatusMessage = "SentryDrv installed via SentryDrv.inf. Reboot Windows to load the driver.";
+    g_App.StatusMessage = forceReinstall
+        ? "SentryDrv reinstalled from " + WideToUtf8(sysPath) + ". Reboot Windows to load it."
+        : "SentryDrv installed via SentryDrv.inf. Reboot Windows to load the driver.";
     g_App.StatusIsError = false;
     g_App.StatusIsSuccess = true;
     AddLog("[DRV] " + g_App.StatusMessage);
+
+    PromptRestartNowOrLater(hwndParent, forceReinstall);
     return true;
 }
 
@@ -830,7 +951,7 @@ static void RenderManagerCard(float cardWidth, float cardHeight)
         }
         else
         {
-            ImGui::BeginChild("##VolumeListScroll", ImVec2(0.0f, cardHeight - 135.0f), ImGuiChildFlags_None);
+            ImGui::BeginChild("##VolumeListScroll", ImVec2(0.0f, cardHeight - 170.0f), ImGuiChildFlags_None);
             for (const auto& vol : g_App.Volumes)
             {
                 ImGui::PushID((int)vol.VolumeId);
@@ -892,6 +1013,12 @@ static void RenderManagerCard(float cardWidth, float cardHeight)
         ImGui::SameLine();
         if (ImGui::Button("Uninstall Extension"))
             RegisterShellExtension(false);
+        ImGui::PopStyleColor(3);
+
+        ImGui::Dummy(ImVec2(0.0f, 4.0f));
+        PushSecondaryButtonColors();
+        if (ImGui::Button("Reinstall Driver"))
+            InstallDriverViaInf(g_MainHwnd, true);
         ImGui::PopStyleColor(3);
 
         RenderStatusLine();
@@ -1080,7 +1207,7 @@ static void RenderActionCard(float cardWidth, float cardHeight)
 
                 ImGui::PushTextWrapPos(0.0f);
                 ImGui::TextColored(ImVec4(0.96f, 0.72f, 0.22f, 1.00f),
-                    "This stages existing files via Explorer progress UI, removes the AES-256-XTS header, and restores plaintext access.");
+                    "This decrypts the volume in-place, removes the dual AES-256-XTS tail headers, and restores plaintext access.");
                 ImGui::PopTextWrapPos();
                 ImGui::Dummy(ImVec2(0.0f, 10.0f));
 
@@ -1150,7 +1277,7 @@ static void RenderSentryWindow()
         float availHeight = winH - debugHeight;
 
         float cardWidth = (g_App.Mode == AppMode::Manager) ? 590.0f : 460.0f;
-        float cardHeight = (g_App.Mode == AppMode::Manager) ? 350.0f : 315.0f;
+        float cardHeight = (g_App.Mode == AppMode::Manager) ? 385.0f : 315.0f;
         ImVec2 cardPos((winW - cardWidth) * 0.5f, (availHeight - cardHeight) * 0.5f - 10.0f);
         if (cardPos.y < 16.0f) cardPos.y = 16.0f;
         ImGui::SetCursorPos(cardPos);
@@ -1327,7 +1454,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
                                   L"\n\n(A Windows reboot will be required afterward.)";
             if (MessageBoxW(nullptr, prompt.c_str(), L"SentryOne — Driver Not Installed", MB_YESNO | MB_ICONQUESTION) == IDYES)
             {
-                InstallDriverViaInf(nullptr);
+                InstallDriverViaInf(nullptr, false);
+                if (g_App.ShouldQuit)
+                    return 0;
             }
         }
     }

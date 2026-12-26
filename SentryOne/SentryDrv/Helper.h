@@ -18,3 +18,17 @@
     _In_ ULONG Length,
     _In_ ULONGLONG PhysicalOffset
 );
+
+ NTSTATUS SyncQueryLowerVolumeLength(
+    _In_ PDEVICE_OBJECT LowerDevice,
+    _Out_ PULONGLONG OutPhysicalLength
+);
+
+ ULONGLONG ComputeHeaderChecksum(_In_ const SENTRYONE_DISK_HEADER* Hdr);
+
+ VOID ComputeTailLayout(
+    _In_ ULONGLONG PhysicalLength,
+    _Out_ PULONGLONG OutUsableLength,
+    _Out_ PULONGLONG OutBackupOffset,
+    _Out_ PULONGLONG OutPrimaryOffset
+);

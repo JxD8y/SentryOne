@@ -19,11 +19,18 @@ extern volatile LONG64 g_NextSessionId;
 
 #define SENTRYONE_POOL_TAG              '1rtS'
 
-// 4KB header size (sector-aligned for both 512B and 4KB-native disks)
+// Dual 4KB tail headers (primary at tailBase - 4KB, backup at tailBase - 8KB).
+// Keeping headers at the END of the volume preserves logical offset 0 == physical offset 0
+// so protecting an existing filesystem never corrupts its boot sector, and formatting
+// a protected volume (which only sees UsableLength = tailBase - 8KB) never wipes headers.
 #define SENTRYONE_HEADER_SIZE           4096
+#define SENTRYONE_RESERVED_TAIL         (SENTRYONE_HEADER_SIZE * 2)
+#define SENTRYONE_MIN_VOLUME_SIZE       (64ULL * 1024ULL)
+#define SENTRYONE_TRANSFORM_CHUNK_SIZE  (128UL * 1024UL)
 #define SENTRYONE_SECTOR_SIZE           512
 #define SENTRYONE_HEADER_MAGIC          0x31305952544E4553ULL // "SENTRY01" (little-endian)
-#define SENTRYONE_HEADER_VER            2
+#define SENTRYONE_HEADER_VER            3
+#define SENTRYONE_HDR_FLAG_ENCRYPTED    0x00000001UL
 #define SENTRYONE_SALT_SIZE             32
 #define SENTRYONE_KEY_VERIFIER_SIZE     32
 #define SENTRYONE_PBKDF2_ITERATIONS     100000
@@ -32,11 +39,15 @@ extern volatile LONG64 g_NextSessionId;
 #pragma pack(push, 1)
 typedef struct _SENTRYONE_DISK_HEADER {
     ULONGLONG Magic;                                    // SENTRYONE_HEADER_MAGIC
-    ULONG     Version;                                  // SENTRYONE_HEADER_VER
+    ULONG     Version;                                  // SENTRYONE_HEADER_VER (3)
     ULONG     KdfIterations;                            // PBKDF2-HMAC-SHA256 iteration count
+    ULONG     HeaderFlags;                              // SENTRYONE_HDR_FLAG_*
+    ULONG     Reserved0;                                // Must be 0
+    ULONGLONG UsableLength;                             // Bytes [0, UsableLength) encrypted
     UCHAR     Salt[SENTRYONE_SALT_SIZE];                // Per-volume random salt
     UCHAR     KeyVerifier[SENTRYONE_KEY_VERIFIER_SIZE]; // Derived verifier tag
-    UCHAR     Reserved[SENTRYONE_HEADER_SIZE - 16 - SENTRYONE_SALT_SIZE - SENTRYONE_KEY_VERIFIER_SIZE];
+    ULONGLONG HeaderChecksum;                           // FNV-1a 64-bit over preceding bytes
+    UCHAR     Reserved[SENTRYONE_HEADER_SIZE - 32 - SENTRYONE_SALT_SIZE - SENTRYONE_KEY_VERIFIER_SIZE - 8];
 } SENTRYONE_DISK_HEADER, * PSENTRYONE_DISK_HEADER;
 #pragma pack(pop)
 
@@ -99,6 +110,8 @@ struct _VOLUME_FILTER_EXTENSION {
     ULONG                  KdfIterations;
     UCHAR                  KeySalt[SENTRYONE_SALT_SIZE];
     UCHAR                  KeyVerifier[SENTRYONE_KEY_VERIFIER_SIZE];
+    ULONGLONG              PhysicalLength;
+    ULONGLONG              UsableLength;
     BOOLEAN                HeaderProbed;
 };
 

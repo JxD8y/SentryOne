@@ -22,13 +22,25 @@ NTSTATUS DispatchWrite(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp);
 NTSTATUS WriteOnDiskHeader(
     _In_ PVOLUME_FILTER_EXTENSION VolExt,
     _In_ BOOLEAN WriteValidHeader,
+    _In_ ULONGLONG PhysicalLength,
+    _In_ ULONGLONG UsableLength,
+    _In_ ULONG HeaderFlags,
     _In_ ULONG KdfIterations,
     _In_reads_bytes_opt_(SENTRYONE_SALT_SIZE) const UCHAR* Salt,
     _In_reads_bytes_opt_(SENTRYONE_KEY_VERIFIER_SIZE) const UCHAR* KeyVerifier
 );
 
+NTSTATUS TransformVolumeInPlace(
+    _In_ PVOLUME_FILTER_EXTENSION VolExt,
+    _In_ PSENTRYONE_CRYPTO_KEY KeyCtx,
+    _In_ ULONGLONG UsableLength,
+    _In_ BOOLEAN Encrypt,
+    _Out_ PULONGLONG OutBytesTransformed
+);
+
 PSENTRYONE_CRYPTO_KEY AcquireVolumeCryptoKey(
     _In_ PVOLUME_FILTER_EXTENSION VolExt,
     _Out_ SENTRYONE_VOLUME_STATE* OutState,
-    _Out_ BOOLEAN* OutTransitioning
+    _Out_ BOOLEAN* OutTransitioning,
+    _Out_ PULONGLONG OutUsableLength
 );
