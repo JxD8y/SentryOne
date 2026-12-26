@@ -114,10 +114,20 @@ namespace SentryProgress
         return true;
     }
 
+    static std::wstring ToLongPath(const std::wstring& path)
+    {
+        if (path.size() < 240 || path.rfind(L"\\\\?\\", 0) == 0)
+            return path;
+        if (path.rfind(L"\\\\", 0) == 0)
+            return L"\\\\?\\UNC\\" + path.substr(2);
+        return L"\\\\?\\" + path;
+    }
+
     static bool CollectFilesRecursive(
         const std::wstring& rootDir,
         const std::wstring& relDir,
         std::vector<FileEntry>& outFiles,
+        std::vector<std::wstring>& outDirs,
         ULONGLONG& outTotalBytes,
         ProgressDialogGuard& dlg,
         bool& outCancelled,
@@ -141,7 +151,7 @@ namespace SentryProgress
         searchPath += L"*";
 
         WIN32_FIND_DATAW fd = {};
-        HANDLE hFind = FindFirstFileW(searchPath.c_str(), &fd);
+        HANDLE hFind = FindFirstFileW(ToLongPath(searchPath).c_str(), &fd);
         if (hFind == INVALID_HANDLE_VALUE)
         {
             DWORD err = GetLastError();
@@ -172,7 +182,8 @@ namespace SentryProgress
             {
                 if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
                     continue;
-                if (!CollectFilesRecursive(rootDir, relPath, outFiles, outTotalBytes, dlg, outCancelled, outError))
+                outDirs.push_back(relPath);
+                if (!CollectFilesRecursive(rootDir, relPath, outFiles, outDirs, outTotalBytes, dlg, outCancelled, outError))
                 {
                     FindClose(hFind);
                     return false;
@@ -252,8 +263,11 @@ namespace SentryProgress
             return false;
         }
 
+        std::wstring longSrc = ToLongPath(srcPath);
+        std::wstring longDst = ToLongPath(dstPath);
+
         HANDLE hSrc = CreateFileW(
-            srcPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            longSrc.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
             nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr
         );
         if (hSrc == INVALID_HANDLE_VALUE)
@@ -262,8 +276,12 @@ namespace SentryProgress
             return false;
         }
 
+        DWORD srcAttrs = GetFileAttributesW(longSrc.c_str());
+        FILETIME ftCreate = {}, ftAccess = {}, ftWrite = {};
+        bool hasTimes = GetFileTime(hSrc, &ftCreate, &ftAccess, &ftWrite) != FALSE;
+
         HANDLE hDst = CreateFileW(
-            dstPath.c_str(), GENERIC_WRITE, 0,
+            longDst.c_str(), GENERIC_WRITE, 0,
             nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr
         );
         if (hDst == INVALID_HANDLE_VALUE)
@@ -299,9 +317,15 @@ namespace SentryProgress
                 break;
 
             DWORD writtenBytes = 0;
-            if (!WriteFile(hDst, buffer.data(), readBytes, &writtenBytes, nullptr) || writtenBytes != readBytes)
+            if (!WriteFile(hDst, buffer.data(), readBytes, &writtenBytes, nullptr))
             {
                 outError = GetLastError();
+                ok = false;
+                break;
+            }
+            if (writtenBytes != readBytes)
+            {
+                outError = ERROR_WRITE_FAULT;
                 ok = false;
                 break;
             }
@@ -310,12 +334,28 @@ namespace SentryProgress
             dlg.Update(bytesDone, totalBytes, phaseLabel, displayRelPath.c_str());
         }
 
+        if (ok && hasTimes)
+        {
+            SetFileTime(hDst, &ftCreate, &ftAccess, &ftWrite);
+        }
+
         CloseHandle(hDst);
         CloseHandle(hSrc);
 
+        if (ok && srcAttrs != INVALID_FILE_ATTRIBUTES)
+        {
+            DWORD preserveAttrs = srcAttrs & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN |
+                                              FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE);
+            if (preserveAttrs != 0)
+            {
+                SetFileAttributesW(longDst.c_str(), preserveAttrs);
+            }
+        }
+
         if (!ok)
         {
-            DeleteFileW(dstPath.c_str());
+            SetFileAttributesW(longDst.c_str(), FILE_ATTRIBUTE_NORMAL);
+            DeleteFileW(longDst.c_str());
         }
         return ok;
     }
@@ -343,7 +383,8 @@ namespace SentryProgress
         }
 
         const ULONGLONG marginBytes = 16ULL * 1024ULL * 1024ULL;
-        if (freeBytes.QuadPart < requiredBytes + marginBytes)
+        if (requiredBytes > MAXULONGLONG - marginBytes ||
+            freeBytes.QuadPart < requiredBytes + marginBytes)
         {
             outErr = "Not enough free space in the staging drive to safely back up existing files.";
             return false;
@@ -400,13 +441,14 @@ namespace SentryProgress
         dlg.Start(hwndParent, title.c_str(), L"Preparing volume...");
 
         std::vector<FileEntry> files;
+        std::vector<std::wstring> dirs;
         ULONGLONG totalBytes = 0;
 
         if (hasMount)
         {
             bool scanCancelled = false;
             DWORD scanErr = ERROR_SUCCESS;
-            if (!CollectFilesRecursive(mountRoot, L"", files, totalBytes, dlg, scanCancelled, scanErr))
+            if (!CollectFilesRecursive(mountRoot, L"", files, dirs, totalBytes, dlg, scanCancelled, scanErr))
             {
                 result.Cancelled = scanCancelled;
                 result.ErrorCode = scanErr;
@@ -501,23 +543,37 @@ namespace SentryProgress
 
         SentryClient::NotifyShellDriveChanged(vol.MountPoint);
 
-        // Phase 2: Write files back if the mounted filesystem is writable
-        if (!files.empty())
+        // Phase 2: Write directories and files back if the mounted filesystem is writable
+        if (!files.empty() || !dirs.empty())
         {
             DWORD attrs = GetFileAttributesW(mountRoot.c_str());
             if (attrs == INVALID_FILE_ATTRIBUTES)
             {
-                // Keep backup safe — raw volume header offset shifted by 4KB so filesystem needs reformatting
+                if (!files.empty())
+                {
+                    // Keep backup safe — raw volume header offset shifted by 4KB so filesystem needs reformatting
+                    result.Success = true;
+                    result.BackupPreserved = true;
+                    result.BackupPath = stagingDir;
+                    result.FilesProcessed = files.size();
+                    result.BytesProcessed = totalBytes;
+                    result.Message = (isProtect
+                        ? "Volume header enabled (AES-256-XTS). Next steps: (1) Format the drive in Windows, (2) Copy your backed-up files from: "
+                        : "Protection removed. If Windows prompts to format, format the drive and copy your backed-up files from: ")
+                        + NarrowUtf8(stagingDir);
+                    return result;
+                }
                 result.Success = true;
-                result.BackupPreserved = true;
-                result.BackupPath = stagingDir;
-                result.FilesProcessed = files.size();
-                result.BytesProcessed = totalBytes;
-                result.Message = (isProtect
-                    ? "Volume header enabled (AES-256-XTS). Format the drive in Windows, then copy your backed-up files from: "
-                    : "Protection removed. If Windows prompts to format, copy your backed-up files from: ")
-                    + NarrowUtf8(stagingDir);
+                result.Message = isProtect
+                    ? "Volume header enabled (AES-256-XTS). Format the drive in Windows before storing files."
+                    : "Protection removed. Format the drive in Windows if prompted.";
                 return result;
+            }
+
+            for (const auto& d : dirs)
+            {
+                std::wstring dstDir = mountRoot + d;
+                SHCreateDirectoryExW(nullptr, dstDir.c_str(), nullptr);
             }
 
             for (const auto& f : files)

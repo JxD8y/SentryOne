@@ -7,25 +7,26 @@ static ULONGLONG g_LastRefreshTick = 0;
 static bool g_DriverAvailable = false;
 static SENTRYONE_VOLUME_STATE g_DriveStates[26] = {};
 
-static bool ReadRegistryDriveState(WCHAR driveLetter, SENTRYONE_VOLUME_STATE& outState)
+static void LoadRegistryDriveStates(SENTRYONE_VOLUME_STATE outStates[26])
 {
     HKEY hKey = nullptr;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\SentryOne\\VolumeStates", 0, KEY_READ, &hKey) != ERROR_SUCCESS)
-        return false;
+        return;
 
-    WCHAR name[2] = { driveLetter, L'\0' };
-    DWORD value = 0;
-    DWORD type = 0;
-    DWORD size = sizeof(value);
-    LONG res = RegQueryValueExW(hKey, name, nullptr, &type, (LPBYTE)&value, &size);
-    RegCloseKey(hKey);
-
-    if (res == ERROR_SUCCESS && type == REG_DWORD && value <= SentryOneStateProtectedLocked)
+    for (int i = 0; i < 26; i++)
     {
-        outState = (SENTRYONE_VOLUME_STATE)value;
-        return true;
+        WCHAR name[2] = { (WCHAR)(L'A' + i), L'\0' };
+        DWORD value = 0;
+        DWORD type = 0;
+        DWORD size = sizeof(value);
+        LONG res = RegQueryValueExW(hKey, name, nullptr, &type, (LPBYTE)&value, &size);
+        if (res == ERROR_SUCCESS && type == REG_DWORD && value <= SentryOneStateProtectedLocked)
+        {
+            outStates[i] = (SENTRYONE_VOLUME_STATE)value;
+        }
     }
-    return false;
+
+    RegCloseKey(hKey);
 }
 
 static void RefreshCacheIfNeeded()
@@ -69,12 +70,7 @@ static void RefreshCacheIfNeeded()
             // Explorer runs unelevated while SentryDrv control device requires Admin;
             // fall back to read-only state cache written by elevated SentryGui.exe.
             g_DriverAvailable = false;
-            for (int i = 0; i < 26; i++)
-            {
-                SENTRYONE_VOLUME_STATE st = SentryOneStateUnprotected;
-                if (ReadRegistryDriveState((WCHAR)(L'A' + i), st))
-                    g_DriveStates[i] = st;
-            }
+            LoadRegistryDriveStates(g_DriveStates);
         }
     }
     ReleaseSRWLockExclusive(&g_CacheLock);
@@ -115,7 +111,8 @@ bool GetCachedDriveState(LPCWSTR path, SENTRYONE_VOLUME_STATE& outState)
 bool LaunchSentryGui(LPCWSTR arguments, bool elevate)
 {
     WCHAR dllPath[MAX_PATH + 1] = {};
-    if (!GetModuleFileNameW(g_hModule, dllPath, MAX_PATH))
+    DWORD pathLen = GetModuleFileNameW(g_hModule, dllPath, MAX_PATH);
+    if (pathLen == 0 || pathLen >= MAX_PATH)
         return false;
 
     WCHAR* lastSlash = wcsrchr(dllPath, L'\\');

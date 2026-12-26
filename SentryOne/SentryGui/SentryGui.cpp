@@ -136,21 +136,30 @@ static void PublishVolumeStatesToRegistry(const std::vector<SENTRYONE_VOLUME_INF
         return;
     }
 
-    // Clear all A-Z values first so stale letters don't keep old overlays
-    for (int i = 0; i < 26; i++)
-    {
-        WCHAR name[2] = { (WCHAR)(L'A' + i), L'\0' };
-        RegDeleteValueW(hKey, name);
-    }
-
+    bool present[26] = {};
     for (const auto& v : vols)
     {
         WCHAR colon[3];
         if (SentryClient::NormalizeDriveColon(v.MountPoint, colon))
         {
-            WCHAR name[2] = { colon[0], L'\0' };
-            DWORD stateVal = (DWORD)v.State;
-            RegSetValueExW(hKey, name, 0, REG_DWORD, (const BYTE*)&stateVal, sizeof(stateVal));
+            int idx = colon[0] - L'A';
+            if (idx >= 0 && idx < 26)
+            {
+                present[idx] = true;
+                WCHAR name[2] = { colon[0], L'\0' };
+                DWORD stateVal = (DWORD)v.State;
+                RegSetValueExW(hKey, name, 0, REG_DWORD, (const BYTE*)&stateVal, sizeof(stateVal));
+            }
+        }
+    }
+
+    // Remove only drive letters that are no longer mounted (avoids overlay flicker)
+    for (int i = 0; i < 26; i++)
+    {
+        if (!present[i])
+        {
+            WCHAR name[2] = { (WCHAR)(L'A' + i), L'\0' };
+            RegDeleteValueW(hKey, name);
         }
     }
 
@@ -191,14 +200,51 @@ static void RefreshVolumes()
 
     if (!g_App.TargetArg.empty())
     {
-        SENTRYONE_VOLUME_INFO found = {};
-        if (SentryClient::FindVolumeByArg(g_App.TargetArg.c_str(), found, &err))
+        bool matched = false;
+        bool allDigits = true;
+        for (wchar_t ch : g_App.TargetArg)
         {
-            g_App.TargetVolume = found;
-            g_App.HasTargetVolume = true;
-            RefreshTargetMetadata();
+            if (ch < L'0' || ch > L'9') { allDigits = false; break; }
         }
-        else
+        if (allDigits)
+        {
+            ULONG id = wcstoul(g_App.TargetArg.c_str(), nullptr, 10);
+            for (const auto& v : g_App.Volumes)
+            {
+                if (v.VolumeId == id)
+                {
+                    g_App.TargetVolume = v;
+                    g_App.HasTargetVolume = true;
+                    RefreshTargetMetadata();
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched)
+        {
+            WCHAR targetColon[3] = {};
+            bool targetIsDrive = SentryClient::NormalizeDriveColon(g_App.TargetArg.c_str(), targetColon);
+            for (const auto& v : g_App.Volumes)
+            {
+                WCHAR volColon[3] = {};
+                bool match = false;
+                if (targetIsDrive && SentryClient::NormalizeDriveColon(v.MountPoint, volColon))
+                    match = (volColon[0] == targetColon[0]);
+                else
+                    match = (_wcsicmp(v.MountPoint, g_App.TargetArg.c_str()) == 0 ||
+                             _wcsicmp(v.DeviceName, g_App.TargetArg.c_str()) == 0);
+                if (match)
+                {
+                    g_App.TargetVolume = v;
+                    g_App.HasTargetVolume = true;
+                    RefreshTargetMetadata();
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched)
         {
             g_App.HasTargetVolume = false;
             g_App.StatusMessage = "Volume not found: " + WideToUtf8(g_App.TargetArg);
@@ -402,6 +448,12 @@ static void PollMigrationCompletion()
     RefreshVolumes();
     if (g_App.HasTargetVolume)
         SentryClient::NotifyShellDriveChanged(g_App.TargetVolume.MountPoint);
+
+    if (res.Success && !res.BackupPreserved &&
+        (g_App.Mode == AppMode::Protect || g_App.Mode == AppMode::Unprotect))
+    {
+        g_App.Mode = AppMode::Manager;
+    }
 }
 
 static void PushAccentButtonColors()
@@ -1165,6 +1217,19 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
     case WM_SYSCOMMAND:
         if ((wParam & 0xfff0) == SC_KEYMENU) return 0;
+        break;
+
+    case WM_CLOSE:
+        if (g_App.MigrationRunning.load())
+        {
+            MessageBoxW(
+                hWnd,
+                L"A volume migration is currently running.\nPlease wait for it to finish or click Cancel on the Explorer progress dialog.",
+                L"SentryOne",
+                MB_OK | MB_ICONINFORMATION
+            );
+            return 0;
+        }
         break;
 
     case WM_DESTROY:

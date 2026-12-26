@@ -259,8 +259,8 @@ namespace SentryClient
         BOOL ok = FALSE;
         DWORD err = ERROR_SUCCESS;
 
-        VirtualLock(&nonceResp, sizeof(nonceResp));
-        VirtualLock(&keyReq, sizeof(keyReq));
+        bool lockedNonce = VirtualLock(&nonceResp, sizeof(nonceResp)) != FALSE;
+        bool lockedReq = VirtualLock(&keyReq, sizeof(keyReq)) != FALSE;
 
         ok = DeviceIoControl(
             hDev,
@@ -289,6 +289,7 @@ namespace SentryClient
         {
             keyReq.MaskedPassphrase[i] = (UCHAR)passphraseUtf8[i] ^ nonceResp.Nonce[i];
         }
+        SecureZeroMemory(&nonceResp, sizeof(nonceResp));
 
         ok = DeviceIoControl(
             hDev,
@@ -306,8 +307,8 @@ namespace SentryClient
     Cleanup:
         SecureZeroMemory(&nonceResp, sizeof(nonceResp));
         SecureZeroMemory(&keyReq, sizeof(keyReq));
-        VirtualUnlock(&nonceResp, sizeof(nonceResp));
-        VirtualUnlock(&keyReq, sizeof(keyReq));
+        if (lockedNonce) VirtualUnlock(&nonceResp, sizeof(nonceResp));
+        if (lockedReq) VirtualUnlock(&keyReq, sizeof(keyReq));
         CloseHandle(hDev);
 
         if (outError) *outError = err;

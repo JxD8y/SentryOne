@@ -100,8 +100,11 @@ public:
 
     STDMETHODIMP QueryContextMenu(HMENU hmenu, UINT indexMenu, UINT idCmdFirst, UINT idCmdLast, UINT uFlags) override
     {
-        UNREFERENCED_PARAMETER(idCmdLast);
         if (!m_HasDrive || (uFlags & CMF_DEFAULTONLY))
+            return MAKE_HRESULT(SEVERITY_SUCCESS, 0, 0);
+
+        UINT needed = (m_State == SentryOneStateProtectedUnlocked) ? 2u : 1u;
+        if (idCmdLast < idCmdFirst || (idCmdLast - idCmdFirst + 1) < needed)
             return MAKE_HRESULT(SEVERITY_SUCCESS, 0, 0);
 
         m_CmdMap.clear();
