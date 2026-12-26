@@ -10,7 +10,11 @@ static BOOLEAN IsValidProtectedIoRange(
     }
 
     ULONGLONG offset = (ULONGLONG)ByteOffset.QuadPart;
-    if (offset > MAXULONGLONG - SENTRYONE_HEADER_SIZE) {
+    if (offset > (ULONGLONG)MAXLONGLONG - SENTRYONE_HEADER_SIZE) {
+        return FALSE;
+    }
+
+    if ((ULONGLONG)Length > (ULONGLONG)MAXLONGLONG - SENTRYONE_HEADER_SIZE - offset) {
         return FALSE;
     }
 
@@ -92,7 +96,17 @@ NTSTATUS DispatchRead(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
     }
 
     SENTRYONE_VOLUME_STATE state;
-    PSENTRYONE_CRYPTO_KEY keyCtx = AcquireVolumeCryptoKey(volExt, &state);
+    BOOLEAN transitioning = FALSE;
+    PSENTRYONE_CRYPTO_KEY keyCtx = AcquireVolumeCryptoKey(volExt, &state, &transitioning);
+
+    if (transitioning) {
+        ReleaseCryptoKey(keyCtx);
+        Irp->IoStatus.Status = STATUS_DEVICE_BUSY;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        IoReleaseRemoveLock(&volExt->RemoveLock, Irp);
+        return STATUS_DEVICE_BUSY;
+    }
 
     if (state == SentryOneStateProtectedLocked) {
         ReleaseCryptoKey(keyCtx);
@@ -193,7 +207,17 @@ NTSTATUS DispatchWrite(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
     }
 
     SENTRYONE_VOLUME_STATE state;
-    PSENTRYONE_CRYPTO_KEY keyCtx = AcquireVolumeCryptoKey(volExt, &state);
+    BOOLEAN transitioning = FALSE;
+    PSENTRYONE_CRYPTO_KEY keyCtx = AcquireVolumeCryptoKey(volExt, &state, &transitioning);
+
+    if (transitioning) {
+        ReleaseCryptoKey(keyCtx);
+        Irp->IoStatus.Status = STATUS_DEVICE_BUSY;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        IoReleaseRemoveLock(&volExt->RemoveLock, Irp);
+        return STATUS_DEVICE_BUSY;
+    }
 
     if (state == SentryOneStateProtectedLocked) {
         ReleaseCryptoKey(keyCtx);
@@ -338,7 +362,8 @@ NTSTATUS WriteOnDiskHeader(
 
 PSENTRYONE_CRYPTO_KEY AcquireVolumeCryptoKey(
     _In_ PVOLUME_FILTER_EXTENSION VolExt,
-    _Out_ SENTRYONE_VOLUME_STATE* OutState
+    _Out_ SENTRYONE_VOLUME_STATE* OutState,
+    _Out_ BOOLEAN* OutTransitioning
 )
 {
     KIRQL oldIrql;
@@ -346,8 +371,11 @@ PSENTRYONE_CRYPTO_KEY AcquireVolumeCryptoKey(
 
     KeAcquireSpinLock(&VolExt->StateLock, &oldIrql);
     *OutState = VolExt->State;
+    *OutTransitioning = VolExt->TransitionInProgress;
 
-    if (VolExt->State == SentryOneStateProtectedUnlocked && VolExt->HasKey && VolExt->CryptoKey != NULL) {
+    if (!VolExt->TransitionInProgress &&
+        VolExt->State == SentryOneStateProtectedUnlocked &&
+        VolExt->HasKey && VolExt->CryptoKey != NULL) {
         keyCtx = VolExt->CryptoKey;
         ReferenceCryptoKey(keyCtx);
     }

@@ -43,6 +43,28 @@ namespace SentryClient
         return true;
     }
 
+    bool IsSystemDrive(LPCWSTR mountPoint)
+    {
+        WCHAR volColon[3];
+        if (!NormalizeDriveColon(mountPoint, volColon))
+            return false;
+
+        WCHAR winDir[MAX_PATH + 1] = {};
+        if (GetSystemWindowsDirectoryW(winDir, MAX_PATH) >= 2 && winDir[1] == L':')
+        {
+            if (towupper(winDir[0]) == volColon[0])
+                return true;
+        }
+
+        WCHAR sysDrive[8] = {};
+        if (GetEnvironmentVariableW(L"SystemDrive", sysDrive, ARRAYSIZE(sysDrive)) >= 2 && sysDrive[1] == L':')
+        {
+            if (towupper(sysDrive[0]) == volColon[0])
+                return true;
+        }
+        return false;
+    }
+
     std::wstring BuildVolumeWin32Path(const SENTRYONE_VOLUME_INFO& vol)
     {
         WCHAR colon[3];
@@ -106,6 +128,17 @@ namespace SentryClient
         );
         DWORD err = ok ? ERROR_SUCCESS : GetLastError();
         CloseHandle(hDev);
+
+        if (ok && bytesReturned < sizeof(outResp))
+        {
+            ZeroMemory(&outResp, sizeof(outResp));
+            err = ERROR_INVALID_DATA;
+            ok = FALSE;
+        }
+        else if (ok && outResp.Count > SENTRYONE_MAX_VOLUMES)
+        {
+            outResp.Count = SENTRYONE_MAX_VOLUMES;
+        }
 
         if (outError) *outError = err;
         return ok != FALSE;
@@ -242,6 +275,12 @@ namespace SentryClient
             err = GetLastError();
             goto Cleanup;
         }
+        if (bytesReturned < sizeof(nonceResp) || nonceResp.SessionId == 0)
+        {
+            ok = FALSE;
+            err = ERROR_INVALID_DATA;
+            goto Cleanup;
+        }
 
         keyReq.VolumeId = volumeId;
         keyReq.SessionId = nonceResp.SessionId;
@@ -323,11 +362,12 @@ namespace SentryClient
         return SendSimpleOp(IOCTL_SENTRYONE_UNPROTECT_VOLUME, volumeId, outError);
     }
 
-    bool DismountVolume(const SENTRYONE_VOLUME_INFO& vol, DWORD* outError)
+    bool LockAndDismountVolume(const SENTRYONE_VOLUME_INFO& vol, HANDLE* outLockedHandle, DWORD* outError)
     {
+        if (outLockedHandle) *outLockedHandle = INVALID_HANDLE_VALUE;
         if (outError) *outError = ERROR_SUCCESS;
-        std::wstring path = BuildVolumeWin32Path(vol);
 
+        std::wstring path = BuildVolumeWin32Path(vol);
         HANDLE hVol = CreateFileW(
             path.c_str(),
             GENERIC_READ | GENERIC_WRITE,
@@ -344,12 +384,38 @@ namespace SentryClient
         }
 
         DWORD bytesReturned = 0;
-        BOOL ok = DeviceIoControl(hVol, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &bytesReturned, nullptr);
-        DWORD err = ok ? ERROR_SUCCESS : GetLastError();
-        CloseHandle(hVol);
+        if (!DeviceIoControl(hVol, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &bytesReturned, nullptr))
+        {
+            DWORD lockErr = GetLastError();
+            CloseHandle(hVol);
+            if (outError) *outError = lockErr;
+            return false;
+        }
 
-        if (outError) *outError = err;
-        return ok != FALSE;
+        if (!DeviceIoControl(hVol, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &bytesReturned, nullptr))
+        {
+            DWORD dismountErr = GetLastError();
+            DeviceIoControl(hVol, FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, &bytesReturned, nullptr);
+            CloseHandle(hVol);
+            if (outError) *outError = dismountErr;
+            return false;
+        }
+
+        if (outLockedHandle)
+        {
+            *outLockedHandle = hVol;
+        }
+        else
+        {
+            DeviceIoControl(hVol, FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, &bytesReturned, nullptr);
+            CloseHandle(hVol);
+        }
+        return true;
+    }
+
+    bool DismountVolume(const SENTRYONE_VOLUME_INFO& vol, DWORD* outError)
+    {
+        return LockAndDismountVolume(vol, nullptr, outError);
     }
 
     bool GetVolumeSizeBytes(const SENTRYONE_VOLUME_INFO& vol, ULONGLONG& outBytes, DWORD* outError)

@@ -8,6 +8,7 @@ namespace SentryClient
 {
     bool NormalizeDriveRoot(LPCWSTR input, WCHAR outRoot[4]);
     bool NormalizeDriveColon(LPCWSTR input, WCHAR outColon[3]);
+    bool IsSystemDrive(LPCWSTR mountPoint);
     std::wstring BuildVolumeWin32Path(const SENTRYONE_VOLUME_INFO& vol);
 
     HANDLE OpenControlDevice(DWORD desiredAccess);
@@ -21,6 +22,7 @@ namespace SentryClient
     bool LockVolume(ULONG volumeId, DWORD* outError = nullptr);
     bool UnprotectVolume(ULONG volumeId, DWORD* outError = nullptr);
 
+    bool LockAndDismountVolume(const SENTRYONE_VOLUME_INFO& vol, HANDLE* outLockedHandle, DWORD* outError = nullptr);
     bool DismountVolume(const SENTRYONE_VOLUME_INFO& vol, DWORD* outError = nullptr);
     bool GetVolumeSizeBytes(const SENTRYONE_VOLUME_INFO& vol, ULONGLONG& outBytes, DWORD* outError = nullptr);
     bool GetVolumeLabelAndFs(LPCWSTR mountPoint, std::wstring& outLabel, std::wstring& outFs);

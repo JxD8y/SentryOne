@@ -29,5 +29,6 @@ NTSTATUS WriteOnDiskHeader(
 
 PSENTRYONE_CRYPTO_KEY AcquireVolumeCryptoKey(
     _In_ PVOLUME_FILTER_EXTENSION VolExt,
-    _Out_ SENTRYONE_VOLUME_STATE* OutState
+    _Out_ SENTRYONE_VOLUME_STATE* OutState,
+    _Out_ BOOLEAN* OutTransitioning
 );

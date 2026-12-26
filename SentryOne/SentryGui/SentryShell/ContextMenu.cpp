@@ -142,8 +142,15 @@ public:
         if (!pici || !m_HasDrive)
             return E_INVALIDARG;
 
-        if (HIWORD(pici->lpVerb) != 0)
+        if (!IS_INTRESOURCE(pici->lpVerb))
             return E_FAIL;
+
+        if (pici->cbSize >= sizeof(CMINVOKECOMMANDINFOEX) &&
+            (pici->fMask & CMIC_MASK_UNICODE) &&
+            !IS_INTRESOURCE(reinterpret_cast<const CMINVOKECOMMANDINFOEX*>(pici)->lpVerbW))
+        {
+            return E_FAIL;
+        }
 
         UINT offset = LOWORD(pici->lpVerb);
         if (offset >= m_CmdMap.size())
@@ -153,16 +160,16 @@ public:
         switch (m_CmdMap[offset])
         {
         case CmdProtect:
-            StringCchPrintfW(args, ARRAYSIZE(args), L"--protect \"%s\"", m_DriveRoot);
+            StringCchPrintfW(args, ARRAYSIZE(args), L"--protect %s", m_DriveRoot);
             break;
         case CmdUnlock:
-            StringCchPrintfW(args, ARRAYSIZE(args), L"--unlock \"%s\"", m_DriveRoot);
+            StringCchPrintfW(args, ARRAYSIZE(args), L"--unlock %s", m_DriveRoot);
             break;
         case CmdLock:
-            StringCchPrintfW(args, ARRAYSIZE(args), L"--lock \"%s\"", m_DriveRoot);
+            StringCchPrintfW(args, ARRAYSIZE(args), L"--lock %s", m_DriveRoot);
             break;
         case CmdUnprotect:
-            StringCchPrintfW(args, ARRAYSIZE(args), L"--unprotect \"%s\"", m_DriveRoot);
+            StringCchPrintfW(args, ARRAYSIZE(args), L"--unprotect %s", m_DriveRoot);
             break;
         default:
             return E_INVALIDARG;
