@@ -18,6 +18,7 @@
 
 #include "DriverClient.h"
 #include "VolumeProgress.h"
+#include "resource.h"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dwmapi.lib")
@@ -25,12 +26,25 @@
 #pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "advapi32.lib")
 
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
 #ifndef DWMWA_CAPTION_COLOR
 #define DWMWA_CAPTION_COLOR 35
 #endif
 #ifndef DWMWA_TEXT_COLOR
 #define DWMWA_TEXT_COLOR 36
 #endif
+
+// Fonts & app icon texture loaded during initialization
+static ImFont* g_FontBody = nullptr;
+static ImFont* g_FontTitle = nullptr;
+static ImFont* g_FontSmall = nullptr;
+static ImFont* g_FontMono = nullptr;
+static ID3D11ShaderResourceView* g_AppIconSrv = nullptr;
 
 // DirectX 11 globals
 static ID3D11Device*           g_pd3dDevice = nullptr;
@@ -39,13 +53,14 @@ static IDXGISwapChain*         g_pSwapChain = nullptr;
 static ID3D11RenderTargetView* g_mainRenderTargetView = nullptr;
 static UINT g_ResizeWidth = 0, g_ResizeHeight = 0;
 
-static UINT g_WinWidth = 680;
-static UINT g_WinHeight = 500;
+static UINT g_WinWidth = 720;
+static UINT g_WinHeight = 520;
 static HWND g_MainHwnd = nullptr;
 
 enum class AppMode
 {
     Manager,
+    Advanced,
     Unlock,
     Protect,
     Lock,
@@ -82,6 +97,15 @@ struct AppState
     ULONGLONG TargetSizeBytes = 0;
 
     std::vector<SENTRYONE_VOLUME_INFO> Volumes;
+    struct VolumeMeta
+    {
+        std::wstring Label;
+        std::wstring Fs;
+        ULONGLONG    SizeBytes = 0;
+        ID3D11ShaderResourceView* IconSrv = nullptr;
+        bool         IconAttempted = false;
+    };
+    std::vector<VolumeMeta> VolumeMetas;
 
     char Password[SENTRYONE_MAX_PASSPHRASE_LEN + 1] = {};
     char ConfirmPassword[SENTRYONE_MAX_PASSPHRASE_LEN + 1] = {};
@@ -532,9 +556,237 @@ static bool InstallDriverViaInf(HWND hwndParent, bool forceReinstall = false)
     return true;
 }
 
+static void ClearVolumeIcons()
+{
+    for (auto& meta : g_App.VolumeMetas)
+    {
+        if (meta.IconSrv)
+        {
+            meta.IconSrv->Release();
+            meta.IconSrv = nullptr;
+        }
+        meta.IconAttempted = false;
+    }
+}
+
+static ID3D11ShaderResourceView* CreateTextureFromHIcon(HICON hIcon)
+{
+    if (!hIcon || !g_pd3dDevice)
+        return nullptr;
+
+    ICONINFO ii = {};
+    if (!GetIconInfo(hIcon, &ii))
+        return nullptr;
+
+    int width = 32;
+    int height = 32;
+    BITMAP bm = {};
+    if (ii.hbmColor && GetObjectW(ii.hbmColor, sizeof(bm), &bm) == sizeof(bm) && bm.bmWidth > 0 && bm.bmHeight > 0)
+    {
+        width = bm.bmWidth;
+        height = bm.bmHeight;
+    }
+    if (width > 64) width = 64;
+    if (height > 64) height = 64;
+
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = width;
+    bmi.bmiHeader.biHeight = -height; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    HDC hdcScreen = GetDC(nullptr);
+    HDC hdcMem = CreateCompatibleDC(hdcScreen);
+    void* bits = nullptr;
+    HBITMAP hDib = CreateDIBSection(hdcMem, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    ID3D11ShaderResourceView* srv = nullptr;
+
+    if (hDib && bits)
+    {
+        const size_t pixelCount = (size_t)width * (size_t)height;
+        ZeroMemory(bits, pixelCount * 4);
+        HGDIOBJ oldObj = SelectObject(hdcMem, hDib);
+        DrawIconEx(hdcMem, 0, 0, hIcon, width, height, 0, nullptr, DI_NORMAL);
+        SelectObject(hdcMem, oldObj);
+
+        std::vector<BYTE> rgba(pixelCount * 4);
+        const BYTE* bgra = static_cast<const BYTE*>(bits);
+        bool anyAlpha = false;
+        for (size_t i = 0; i < pixelCount; i++)
+        {
+            if (bgra[i * 4 + 3] != 0)
+            {
+                anyAlpha = true;
+                break;
+            }
+        }
+
+        // If the icon has no embedded alpha channel, extract transparency from hbmMask
+        std::vector<BYTE> maskBits;
+        if (!anyAlpha && ii.hbmMask)
+        {
+            maskBits.resize(pixelCount * 4, 0);
+            BITMAPINFO maskBmi = bmi;
+            GetDIBits(hdcMem, ii.hbmMask, 0, (UINT)height, maskBits.data(), &maskBmi, DIB_RGB_COLORS);
+        }
+
+        for (size_t i = 0; i < pixelCount; i++)
+        {
+            BYTE b = bgra[i * 4 + 0];
+            BYTE g = bgra[i * 4 + 1];
+            BYTE r = bgra[i * 4 + 2];
+            BYTE a = bgra[i * 4 + 3];
+            if (!anyAlpha)
+            {
+                if (!maskBits.empty())
+                    a = (maskBits[i * 4] == 0) ? 255 : 0;
+                else
+                    a = (r | g | b) ? 255 : 0;
+            }
+            rgba[i * 4 + 0] = r;
+            rgba[i * 4 + 1] = g;
+            rgba[i * 4 + 2] = b;
+            rgba[i * 4 + 3] = a;
+        }
+
+        D3D11_TEXTURE2D_DESC desc = {};
+        desc.Width = (UINT)width;
+        desc.Height = (UINT)height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+        D3D11_SUBRESOURCE_DATA initData = {};
+        initData.pSysMem = rgba.data();
+        initData.SysMemPitch = (UINT)(width * 4);
+
+        ID3D11Texture2D* tex = nullptr;
+        if (SUCCEEDED(g_pd3dDevice->CreateTexture2D(&desc, &initData, &tex)) && tex)
+        {
+            D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+            srvDesc.Format = desc.Format;
+            srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            srvDesc.Texture2D.MipLevels = 1;
+            g_pd3dDevice->CreateShaderResourceView(tex, &srvDesc, &srv);
+            tex->Release();
+        }
+    }
+
+    if (hDib) DeleteObject(hDib);
+    if (hdcMem) DeleteDC(hdcMem);
+    if (hdcScreen) ReleaseDC(nullptr, hdcScreen);
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+    return srv;
+}
+
+static ID3D11ShaderResourceView* LoadVolumeShellIcon(const SENTRYONE_VOLUME_INFO& vol)
+{
+    if (!g_pd3dDevice)
+        return nullptr;
+
+    WCHAR root[4] = {};
+    HICON hIcon = nullptr;
+    if (SentryClient::NormalizeDriveRoot(vol.MountPoint, root))
+    {
+        if (vol.State != SentryOneStateProtectedLocked)
+        {
+            SHFILEINFOW sfi = {};
+            if (SHGetFileInfoW(root, 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) && sfi.hIcon)
+                hIcon = sfi.hIcon;
+        }
+
+        if (!hIcon)
+        {
+            SHSTOCKICONID siid = (GetDriveTypeW(root) == DRIVE_REMOVABLE)
+                ? SIID_DRIVEREMOVE
+                : SIID_DRIVEFIXED;
+            SHSTOCKICONINFO sii = {};
+            sii.cbSize = sizeof(sii);
+            if (SUCCEEDED(SHGetStockIconInfo(siid, SHGSI_ICON | SHGSI_LARGEICON, &sii)) && sii.hIcon)
+                hIcon = sii.hIcon;
+        }
+    }
+    else
+    {
+        SHSTOCKICONINFO sii = {};
+        sii.cbSize = sizeof(sii);
+        if (SUCCEEDED(SHGetStockIconInfo(SIID_DRIVEFIXED, SHGSI_ICON | SHGSI_LARGEICON, &sii)) && sii.hIcon)
+            hIcon = sii.hIcon;
+    }
+
+    if (!hIcon)
+        return nullptr;
+
+    ID3D11ShaderResourceView* srv = CreateTextureFromHIcon(hIcon);
+    DestroyIcon(hIcon);
+    return srv;
+}
+
+static void EnsureVolumeIconsLoaded()
+{
+    if (!g_pd3dDevice)
+        return;
+
+    for (size_t i = 0; i < g_App.Volumes.size() && i < g_App.VolumeMetas.size(); i++)
+    {
+        if (!g_App.VolumeMetas[i].IconAttempted)
+        {
+            g_App.VolumeMetas[i].IconAttempted = true;
+            g_App.VolumeMetas[i].IconSrv = LoadVolumeShellIcon(g_App.Volumes[i]);
+        }
+    }
+}
+
+static ID3D11ShaderResourceView* FindVolumeIcon(const SENTRYONE_VOLUME_INFO& vol)
+{
+    EnsureVolumeIconsLoaded();
+    for (size_t i = 0; i < g_App.Volumes.size() && i < g_App.VolumeMetas.size(); i++)
+    {
+        if (g_App.Volumes[i].VolumeId == vol.VolumeId)
+            return g_App.VolumeMetas[i].IconSrv;
+    }
+    return nullptr;
+}
+
+static void LoadAppIconTexture(HINSTANCE hInstance)
+{
+    if (g_AppIconSrv || !g_pd3dDevice)
+        return;
+
+    HICON hIcon = (HICON)LoadImageW(
+        hInstance,
+        MAKEINTRESOURCEW(IDI_SENTRY_APP),
+        IMAGE_ICON,
+        64,
+        64,
+        0);
+    if (!hIcon)
+        return;
+
+    g_AppIconSrv = CreateTextureFromHIcon(hIcon);
+    DestroyIcon(hIcon);
+}
+
+static void ClearAppIconTexture()
+{
+    if (g_AppIconSrv)
+    {
+        g_AppIconSrv->Release();
+        g_AppIconSrv = nullptr;
+    }
+}
+
 static void RefreshVolumes()
 {
+    ClearVolumeIcons();
     g_App.Volumes.clear();
+    g_App.VolumeMetas.clear();
     SENTRYONE_QUERY_RESPONSE resp = {};
     DWORD err = ERROR_SUCCESS;
     if (!SentryClient::QueryVolumes(resp, &err))
@@ -552,7 +804,13 @@ static void RefreshVolumes()
     for (ULONG i = 0; i < resp.Count; i++)
     {
         if (SentryClient::IsMountedBlockDrive(resp.Volumes[i].MountPoint))
+        {
             g_App.Volumes.push_back(resp.Volumes[i]);
+            AppState::VolumeMeta meta;
+            SentryClient::GetVolumeLabelAndFs(resp.Volumes[i].MountPoint, meta.Label, meta.Fs);
+            SentryClient::GetVolumeSizeBytes(resp.Volumes[i], meta.SizeBytes, nullptr);
+            g_App.VolumeMetas.push_back(std::move(meta));
+        }
     }
 
     PublishVolumeStatesToRegistry(g_App.Volumes);
@@ -818,40 +1076,240 @@ static void PollMigrationCompletion()
     }
 }
 
-static void PushAccentButtonColors()
+// ============================================================================
+// Modern Dark Slate Theme & Reusable UI Components
+// ============================================================================
+
+namespace Theme
 {
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.23f, 0.51f, 0.96f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.31f, 0.58f, 0.98f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.18f, 0.43f, 0.85f, 1.00f));
+    static const ImVec4 BgApp         = ImVec4(0.055f, 0.067f, 0.090f, 1.00f); // #0E1117
+    static const ImVec4 BgCard        = ImVec4(0.086f, 0.106f, 0.133f, 1.00f); // #161B22
+    static const ImVec4 BgSurface     = ImVec4(0.110f, 0.133f, 0.169f, 1.00f); // #1C222B
+    static const ImVec4 BgInput       = ImVec4(0.047f, 0.059f, 0.078f, 1.00f); // #0C0F14
+    static const ImVec4 BgLog         = ImVec4(0.039f, 0.047f, 0.063f, 1.00f); // #0A0C10
+
+    static const ImVec4 Border        = ImVec4(0.157f, 0.188f, 0.243f, 1.00f); // #28303E
+    static const ImVec4 BorderSubtle  = ImVec4(0.169f, 0.204f, 0.259f, 1.00f); // #2B3442
+    static const ImVec4 BorderInput   = ImVec4(0.200f, 0.235f, 0.294f, 1.00f); // #333C4B
+
+    static const ImVec4 TextPrimary   = ImVec4(0.941f, 0.965f, 0.988f, 1.00f); // #F0F6FC
+    static const ImVec4 TextSecondary = ImVec4(0.616f, 0.655f, 0.702f, 1.00f); // #9DA7B3
+    static const ImVec4 TextMuted     = ImVec4(0.451f, 0.494f, 0.557f, 1.00f); // #737E8E
+
+    static const ImVec4 Accent        = ImVec4(0.184f, 0.506f, 0.969f, 1.00f); // #2F81F7
+    static const ImVec4 AccentHover   = ImVec4(0.267f, 0.576f, 0.973f, 1.00f); // #4493F8
+    static const ImVec4 AccentActive  = ImVec4(0.141f, 0.424f, 0.878f, 1.00f); // #246CE0
+
+    static const ImVec4 Success       = ImVec4(0.247f, 0.725f, 0.314f, 1.00f); // #3FB950
+    static const ImVec4 Warning       = ImVec4(0.890f, 0.702f, 0.255f, 1.00f); // #E3B341
+    static const ImVec4 Danger        = ImVec4(0.855f, 0.212f, 0.200f, 1.00f); // #DA3633
+    static const ImVec4 DangerHover   = ImVec4(0.898f, 0.325f, 0.294f, 1.00f); // #E5534B
+    static const ImVec4 DangerActive  = ImVec4(0.714f, 0.137f, 0.141f, 1.00f); // #B62324
+    static const ImVec4 Neutral       = ImVec4(0.553f, 0.596f, 0.659f, 1.00f); // #8D98A8
 }
 
-static void PushDangerButtonColors()
+enum class ButtonVariant
 {
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.76f, 0.24f, 0.24f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.86f, 0.31f, 0.31f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.64f, 0.19f, 0.19f, 1.00f));
+    Primary,
+    Secondary,
+    Ghost,
+    Danger,
+    DangerOutline
+};
+
+static void ApplySentryTheme()
+{
+    ImGui::StyleColorsDark();
+    ImGuiStyle& s = ImGui::GetStyle();
+
+    s.WindowRounding    = 0.0f;
+    s.ChildRounding     = 10.0f;
+    s.FrameRounding     = 7.0f;
+    s.PopupRounding     = 8.0f;
+    s.ScrollbarRounding = 6.0f;
+    s.GrabRounding      = 6.0f;
+    s.TabRounding       = 7.0f;
+
+    s.WindowBorderSize  = 0.0f;
+    s.ChildBorderSize   = 1.0f;
+    s.PopupBorderSize   = 1.0f;
+    s.FrameBorderSize   = 1.0f;
+
+    s.WindowPadding     = ImVec2(0.0f, 0.0f);
+    s.FramePadding      = ImVec2(12.0f, 7.0f);
+    s.ItemSpacing       = ImVec2(8.0f, 8.0f);
+    s.ItemInnerSpacing  = ImVec2(8.0f, 6.0f);
+    s.ScrollbarSize     = 9.0f;
+    s.DisabledAlpha     = 0.45f;
+
+    ImVec4* c = s.Colors;
+    c[ImGuiCol_WindowBg]             = Theme::BgApp;
+    c[ImGuiCol_ChildBg]              = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
+    c[ImGuiCol_PopupBg]              = Theme::BgSurface;
+    c[ImGuiCol_Border]               = Theme::Border;
+    c[ImGuiCol_BorderShadow]         = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    c[ImGuiCol_Text]                 = Theme::TextPrimary;
+    c[ImGuiCol_TextDisabled]         = Theme::TextMuted;
+
+    c[ImGuiCol_FrameBg]              = Theme::BgInput;
+    c[ImGuiCol_FrameBgHovered]       = ImVec4(0.095f, 0.114f, 0.145f, 1.00f);
+    c[ImGuiCol_FrameBgActive]        = ImVec4(0.110f, 0.133f, 0.169f, 1.00f);
+
+    c[ImGuiCol_CheckMark]            = Theme::AccentHover;
+    c[ImGuiCol_Separator]            = ImVec4(0.169f, 0.204f, 0.259f, 0.85f);
+    c[ImGuiCol_SeparatorHovered]     = Theme::BorderInput;
+    c[ImGuiCol_SeparatorActive]      = Theme::Accent;
+
+    c[ImGuiCol_ScrollbarBg]          = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
+    c[ImGuiCol_ScrollbarGrab]        = ImVec4(0.220f, 0.255f, 0.314f, 0.85f);
+    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.290f, 0.333f, 0.408f, 1.00f);
+    c[ImGuiCol_ScrollbarGrabActive]  = ImVec4(0.360f, 0.412f, 0.498f, 1.00f);
+
+    c[ImGuiCol_Header]               = ImVec4(0.184f, 0.506f, 0.969f, 0.22f);
+    c[ImGuiCol_HeaderHovered]        = ImVec4(0.184f, 0.506f, 0.969f, 0.32f);
+    c[ImGuiCol_HeaderActive]         = ImVec4(0.184f, 0.506f, 0.969f, 0.42f);
+
+    c[ImGuiCol_Button]               = ImVec4(0.141f, 0.169f, 0.212f, 1.00f);
+    c[ImGuiCol_ButtonHovered]        = ImVec4(0.188f, 0.224f, 0.278f, 1.00f);
+    c[ImGuiCol_ButtonActive]         = ImVec4(0.118f, 0.141f, 0.176f, 1.00f);
+    c[ImGuiCol_NavHighlight]         = Theme::Accent;
+    c[ImGuiCol_TextSelectedBg]       = ImVec4(0.184f, 0.506f, 0.969f, 0.35f);
 }
 
-static void PushSecondaryButtonColors()
+static bool StyledButton(
+    const char* label,
+    ButtonVariant variant,
+    const ImVec2& size = ImVec2(0.0f, 34.0f),
+    float rounding = 7.0f)
 {
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.18f, 0.22f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.25f, 0.30f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.14f, 0.16f, 0.20f, 1.00f));
+    ImVec4 bg, bgHover, bgActive, text, border;
+    switch (variant)
+    {
+    case ButtonVariant::Primary:
+        bg       = Theme::Accent;
+        bgHover  = Theme::AccentHover;
+        bgActive = Theme::AccentActive;
+        text     = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
+        border   = ImVec4(0.32f, 0.62f, 0.99f, 0.45f);
+        break;
+    case ButtonVariant::Danger:
+        bg       = Theme::Danger;
+        bgHover  = Theme::DangerHover;
+        bgActive = Theme::DangerActive;
+        text     = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
+        border   = ImVec4(0.95f, 0.40f, 0.38f, 0.40f);
+        break;
+    case ButtonVariant::DangerOutline:
+        bg       = ImVec4(0.855f, 0.212f, 0.200f, 0.10f);
+        bgHover  = ImVec4(0.855f, 0.212f, 0.200f, 0.24f);
+        bgActive = ImVec4(0.855f, 0.212f, 0.200f, 0.34f);
+        text     = ImVec4(0.980f, 0.478f, 0.455f, 1.00f);
+        border   = ImVec4(0.855f, 0.212f, 0.200f, 0.42f);
+        break;
+    case ButtonVariant::Ghost:
+        bg       = ImVec4(1.0f, 1.0f, 1.0f, 0.035f);
+        bgHover  = ImVec4(1.0f, 1.0f, 1.0f, 0.085f);
+        bgActive = ImVec4(1.0f, 1.0f, 1.0f, 0.120f);
+        text     = Theme::TextSecondary;
+        border   = ImVec4(1.0f, 1.0f, 1.0f, 0.085f);
+        break;
+    case ButtonVariant::Secondary:
+    default:
+        bg       = ImVec4(0.141f, 0.169f, 0.212f, 1.00f);
+        bgHover  = ImVec4(0.192f, 0.227f, 0.282f, 1.00f);
+        bgActive = ImVec4(0.118f, 0.141f, 0.180f, 1.00f);
+        text     = Theme::TextPrimary;
+        border   = ImVec4(0.243f, 0.282f, 0.349f, 0.90f);
+        break;
+    }
+
+    ImGui::PushStyleColor(ImGuiCol_Button, bg);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, bgHover);
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, bgActive);
+    ImGui::PushStyleColor(ImGuiCol_Text, text);
+    ImGui::PushStyleColor(ImGuiCol_Border, border);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, rounding);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(14.0f, 0.0f));
+
+    bool pressed = ImGui::Button(label, size);
+    if (ImGui::IsItemHovered())
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(5);
+    return pressed;
 }
 
 static void PushInputStyle()
 {
-    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.067f, 0.075f, 0.094f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.085f, 0.095f, 0.120f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.095f, 0.105f, 0.135f, 1.00f));
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, Theme::BgInput);
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.075f, 0.090f, 0.118f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.086f, 0.106f, 0.137f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_Border, Theme::BorderInput);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 7.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12.0f, 9.0f));
 }
 
 static void PopInputStyle()
 {
-    ImGui::PopStyleVar(2);
-    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(4);
+}
+
+static ImU32 ToU32(const ImVec4& col, float alphaScale = 1.0f)
+{
+    return ImGui::ColorConvertFloat4ToU32(ImVec4(col.x, col.y, col.z, col.w * alphaScale));
+}
+
+static void DrawShieldLogo(const ImVec2& origin, float size)
+{
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float cx = origin.x + size * 0.5f;
+    const float top = origin.y + size * 0.08f;
+    const float bottom = origin.y + size * 0.94f;
+    const float hw = size * 0.40f;
+
+    ImVec2 pts[6] = {
+        ImVec2(cx, top),
+        ImVec2(cx + hw, origin.y + size * 0.24f),
+        ImVec2(cx + hw * 0.92f, origin.y + size * 0.58f),
+        ImVec2(cx, bottom),
+        ImVec2(cx - hw * 0.92f, origin.y + size * 0.58f),
+        ImVec2(cx - hw, origin.y + size * 0.24f),
+    };
+
+    dl->AddConvexPolyFilled(pts, 6, ToU32(Theme::Accent, 0.22f));
+    dl->AddPolyline(pts, 6, ToU32(Theme::AccentHover, 0.95f), ImDrawFlags_Closed, 1.8f);
+
+    // Subtle keyhole / lock center dot
+    dl->AddCircleFilled(ImVec2(cx, origin.y + size * 0.45f), size * 0.095f, ToU32(Theme::TextPrimary, 0.95f));
+    dl->AddRectFilled(
+        ImVec2(cx - size * 0.048f, origin.y + size * 0.47f),
+        ImVec2(cx + size * 0.048f, origin.y + size * 0.65f),
+        ToU32(Theme::TextPrimary, 0.95f),
+        2.0f);
+}
+
+static void DrawStatusPill(ImDrawList* dl, const ImVec2& pos, const char* text, const ImVec4& accent, float height = 22.0f)
+{
+    ImFont* font = g_FontSmall ? g_FontSmall : ImGui::GetFont();
+    float fontSize = font ? font->LegacySize : ImGui::GetFontSize();
+    ImVec2 textSize = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text);
+
+    const float padX = 10.0f;
+    const float dotR = 3.2f;
+    const float dotGap = 6.0f;
+    const float width = padX + dotR * 2.0f + dotGap + textSize.x + padX;
+    const float rounding = height * 0.5f;
+
+    ImVec2 pMax(pos.x + width, pos.y + height);
+    dl->AddRectFilled(pos, pMax, ToU32(accent, 0.14f), rounding);
+    dl->AddRect(pos, pMax, ToU32(accent, 0.38f), rounding, 0, 1.0f);
+    dl->AddCircleFilled(ImVec2(pos.x + padX + dotR, pos.y + height * 0.5f), dotR, ToU32(accent, 1.0f));
+    dl->AddText(font, fontSize, ImVec2(pos.x + padX + dotR * 2.0f + dotGap, pos.y + (height - textSize.y) * 0.5f), ToU32(accent, 1.0f), text);
 }
 
 static std::string VolumeDisplayName(const SENTRYONE_VOLUME_INFO& vol)
@@ -862,34 +1320,112 @@ static std::string VolumeDisplayName(const SENTRYONE_VOLUME_INFO& vol)
     return name;
 }
 
-static void RenderVolumeSubtitle()
+static std::string VolumeShortLetter(const SENTRYONE_VOLUME_INFO& vol)
 {
-    std::string meta = "Mount: " + VolumeDisplayName(g_App.TargetVolume);
-    if (!g_App.TargetLabel.empty())
-        meta = WideToUtf8(g_App.TargetLabel) + "  |  " + meta;
-    if (!g_App.TargetFs.empty())
-        meta += "  [" + WideToUtf8(g_App.TargetFs) + "]";
-    if (g_App.TargetSizeBytes > 0)
-        meta += "  (" + FormatBytes(g_App.TargetSizeBytes) + ")";
-    ImGui::TextColored(ImVec4(0.58f, 0.63f, 0.72f, 1.00f), "%s", meta.c_str());
+    WCHAR colon[3] = {};
+    if (SentryClient::NormalizeDriveColon(vol.MountPoint, colon))
+        return WideToUtf8(colon);
+    return "VOL";
 }
 
-static void RenderStatusLine()
+static void RenderBrandHeader(const char* subtitle, bool showDriverPill)
 {
-    ImGui::Dummy(ImVec2(0.0f, 6.0f));
-    if (!g_App.StatusMessage.empty())
+    ImVec2 cursor = ImGui::GetCursorScreenPos();
+    const float logoSize = 30.0f;
+    if (g_AppIconSrv)
     {
-        ImVec4 col = g_App.StatusIsError
-            ? ImVec4(0.96f, 0.38f, 0.38f, 1.00f)
-            : (g_App.StatusIsSuccess ? ImVec4(0.30f, 0.82f, 0.55f, 1.00f) : ImVec4(0.95f, 0.75f, 0.30f, 1.00f));
-        ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextColored(col, "%s", g_App.StatusMessage.c_str());
-        ImGui::PopTextWrapPos();
+        ImGui::GetWindowDrawList()->AddImage(
+            (ImTextureID)(intptr_t)g_AppIconSrv,
+            ImVec2(cursor.x, cursor.y + 5.0f),
+            ImVec2(cursor.x + logoSize, cursor.y + 5.0f + logoSize));
     }
     else
     {
-        ImGui::TextDisabled("Direct kernel CNG AES-256-XTS encryption active.");
+        DrawShieldLogo(ImVec2(cursor.x, cursor.y + 4.0f), logoSize);
     }
+
+    ImGui::SetCursorScreenPos(ImVec2(cursor.x + logoSize + 10.0f, cursor.y));
+    if (g_FontTitle) ImGui::PushFont(g_FontTitle);
+    ImGui::TextColored(Theme::TextPrimary, "SentryOne");
+    if (g_FontTitle) ImGui::PopFont();
+
+    if (showDriverPill)
+    {
+        ImGui::SameLine(0.0f, 10.0f);
+        ImVec2 pillPos = ImGui::GetCursorScreenPos();
+        pillPos.y += 2.0f;
+        const char* pillText = "Offline";
+        ImVec4 pillCol = Theme::Danger;
+        if (g_App.DriverStatus == DriverInstallStatus::Connected)
+        {
+            pillText = "Driver Active";
+            pillCol = Theme::Success;
+        }
+        else if (g_App.DriverStatus == DriverInstallStatus::InstalledNeedsReboot)
+        {
+            pillText = "Reboot Required";
+            pillCol = Theme::Warning;
+        }
+        DrawStatusPill(ImGui::GetWindowDrawList(), pillPos, pillText, pillCol, 22.0f);
+    }
+
+    ImGui::SetCursorScreenPos(ImVec2(cursor.x + logoSize + 10.0f, cursor.y + 23.0f));
+    if (g_FontSmall) ImGui::PushFont(g_FontSmall);
+    ImGui::TextColored(Theme::TextMuted, "%s", subtitle);
+    if (g_FontSmall) ImGui::PopFont();
+}
+
+static void RenderVolumeSubtitle()
+{
+    std::string meta = VolumeDisplayName(g_App.TargetVolume);
+    if (!g_App.TargetLabel.empty())
+        meta = WideToUtf8(g_App.TargetLabel) + "  \xE2\x80\xA2  " + meta;
+    if (!g_App.TargetFs.empty())
+        meta += "  \xE2\x80\xA2  " + WideToUtf8(g_App.TargetFs);
+    if (g_App.TargetSizeBytes > 0)
+        meta += "  \xE2\x80\xA2  " + FormatBytes(g_App.TargetSizeBytes);
+
+    if (g_FontSmall) ImGui::PushFont(g_FontSmall);
+    ImGui::TextColored(Theme::TextSecondary, "%s", meta.c_str());
+    if (g_FontSmall) ImGui::PopFont();
+}
+
+static void RenderStatusLine(float width)
+{
+    ImGui::Dummy(ImVec2(0.0f, 4.0f));
+
+    ImVec4 accent = Theme::Neutral;
+    const char* msg = "Hardware-backed CNG AES-256-XTS kernel encryption";
+    bool isBanner = !g_App.StatusMessage.empty();
+    if (isBanner)
+    {
+        msg = g_App.StatusMessage.c_str();
+        accent = g_App.StatusIsError
+            ? Theme::Danger
+            : (g_App.StatusIsSuccess ? Theme::Success : Theme::Warning);
+    }
+
+    ImFont* font = g_FontSmall ? g_FontSmall : ImGui::GetFont();
+    float fontSize = font ? font->LegacySize : ImGui::GetFontSize();
+    float wrapW = width - (isBanner ? 26.0f : 0.0f);
+    ImVec2 textSize = font->CalcTextSizeA(fontSize, FLT_MAX, wrapW, msg);
+    float barH = (isBanner ? textSize.y + 14.0f : textSize.y + 4.0f);
+    if (isBanner && barH < 30.0f) barH = 30.0f;
+
+    ImVec2 pos = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (isBanner)
+    {
+        dl->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + barH), ToU32(accent, 0.11f), 7.0f);
+        dl->AddRect(pos, ImVec2(pos.x + width, pos.y + barH), ToU32(accent, 0.30f), 7.0f, 0, 1.0f);
+        dl->AddRectFilled(ImVec2(pos.x + 1.0f, pos.y + 5.0f), ImVec2(pos.x + 4.0f, pos.y + barH - 5.0f), ToU32(accent, 0.95f), 2.0f);
+        dl->AddText(font, fontSize, ImVec2(pos.x + 14.0f, pos.y + (barH - textSize.y) * 0.5f), ToU32(accent, 1.0f), msg, nullptr, wrapW);
+    }
+    else
+    {
+        dl->AddText(font, fontSize, ImVec2(pos.x, pos.y + 2.0f), ToU32(Theme::TextMuted, 1.0f), msg);
+    }
+    ImGui::Dummy(ImVec2(width, barH));
 }
 
 static void SwitchToVolumeMode(AppMode mode, const SENTRYONE_VOLUME_INFO& vol)
@@ -906,125 +1442,456 @@ static void SwitchToVolumeMode(AppMode mode, const SENTRYONE_VOLUME_INFO& vol)
     RefreshTargetMetadata();
 }
 
-static void RenderManagerCard(float cardWidth, float cardHeight)
+static bool RenderVolumeRow(const SENTRYONE_VOLUME_INFO& vol, const AppState::VolumeMeta& volMeta, float rowWidth)
 {
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.110f, 0.122f, 0.149f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.200f, 0.224f, 0.275f, 1.00f));
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 20.0f));
+    bool listMutated = false;
+    const float rowHeight = 64.0f;
+    ImGui::PushID((int)vol.VolumeId);
 
-    if (ImGui::BeginChild("##ManagerCard", ImVec2(cardWidth, cardHeight), ImGuiChildFlags_Borders))
+    bool isSysDrive = SentryClient::IsSystemDrive(vol.MountPoint);
+    ImVec4 stateCol = Theme::Neutral;
+    const char* stateLabel = "Unprotected";
+    if (isSysDrive && vol.State == SentryOneStateUnprotected)
     {
-        ImGui::TextColored(ImVec4(0.38f, 0.65f, 0.98f, 1.00f), "SentryOne");
-        ImGui::SameLine();
-        ImGui::TextDisabled("|  XTS-AES-256 Volume Manager");
+        stateCol = Theme::Neutral;
+        stateLabel = "System";
+    }
+    else if (vol.State == SentryOneStateProtectedLocked)
+    {
+        stateCol = Theme::Warning;
+        stateLabel = "Locked";
+    }
+    else if (vol.State == SentryOneStateProtectedUnlocked)
+    {
+        stateCol = Theme::Success;
+        stateLabel = "Unlocked";
+    }
 
-        ImGui::SameLine(cardWidth - 110.0f);
-        PushSecondaryButtonColors();
-        if (ImGui::SmallButton("Refresh"))
-            RefreshVolumes();
-        ImGui::PopStyleColor(3);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, Theme::BgSurface);
+    ImGui::PushStyleColor(ImGuiCol_Border, Theme::BorderSubtle);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 9.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 10.0f));
 
-        ImGui::Dummy(ImVec2(0.0f, 8.0f));
-        ImGui::Separator();
-        ImGui::Dummy(ImVec2(0.0f, 6.0f));
+    if (ImGui::BeginChild("##VolRow", ImVec2(rowWidth, rowHeight), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
+    {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        ImVec2 rowStart = ImGui::GetCursorScreenPos();
+        float innerW = ImGui::GetContentRegionAvail().x;
+        float innerH = ImGui::GetContentRegionAvail().y;
 
-        if (!g_App.DriverConnected)
+        const float rightAreaW = (vol.State == SentryOneStateProtectedUnlocked) ? 188.0f : 108.0f;
+
+        // Volume icon tile (Windows Shell icon with subtle state badge dot)
+        const float tileSize = 44.0f;
+        ImVec2 tilePos(rowStart.x, rowStart.y + (innerH - tileSize) * 0.5f);
+        ImVec2 tileMax(tilePos.x + tileSize, tilePos.y + tileSize);
+        dl->AddRectFilled(tilePos, tileMax, ToU32(stateCol, 0.10f), 8.0f);
+        dl->AddRect(tilePos, tileMax, ToU32(stateCol, 0.30f), 8.0f, 0, 1.0f);
+
+        if (volMeta.IconSrv)
         {
-            if (g_App.DriverStatus == DriverInstallStatus::InstalledNeedsReboot)
+            const float iconSize = 32.0f;
+            ImVec2 iMin(tilePos.x + (tileSize - iconSize) * 0.5f, tilePos.y + (tileSize - iconSize) * 0.5f);
+            ImVec2 iMax(iMin.x + iconSize, iMin.y + iconSize);
+            dl->AddImage((ImTextureID)(intptr_t)volMeta.IconSrv, iMin, iMax);
+
+            if (vol.State == SentryOneStateProtectedLocked || vol.State == SentryOneStateProtectedUnlocked)
             {
-                ImGui::TextColored(ImVec4(0.96f, 0.72f, 0.22f, 1.00f),
-                    "SentryDrv is installed, but not active yet. Reboot Windows to load it.");
+                ImVec2 badgeCenter(tileMax.x - 5.0f, tileMax.y - 5.0f);
+                dl->AddCircleFilled(badgeCenter, 6.2f, ToU32(Theme::BgSurface, 1.0f));
+                dl->AddCircleFilled(badgeCenter, 4.4f, ToU32(stateCol, 1.0f));
             }
-            else
-            {
-                ImGui::TextColored(ImVec4(0.96f, 0.38f, 0.38f, 1.00f), "%s",
-                    SentryClient::FormatWin32Error(g_App.LastDriverError).c_str());
-                ImGui::Dummy(ImVec2(0.0f, 8.0f));
-                PushAccentButtonColors();
-                if (ImGui::Button("Install SentryDrv (INF)"))
-                    InstallDriverViaInf(g_MainHwnd);
-                ImGui::PopStyleColor(3);
-            }
-        }
-        else if (g_App.Volumes.empty())
-        {
-            ImGui::TextDisabled("No volumes reported by SentryDrv.");
         }
         else
         {
-            ImGui::BeginChild("##VolumeListScroll", ImVec2(0.0f, cardHeight - 170.0f), ImGuiChildFlags_None);
-            for (const auto& vol : g_App.Volumes)
+            std::string shortLetter = VolumeShortLetter(vol);
+            ImFont* titleFont = g_FontBody ? g_FontBody : ImGui::GetFont();
+            float titleFontSize = titleFont ? titleFont->LegacySize : ImGui::GetFontSize();
+            ImVec2 lSize = titleFont->CalcTextSizeA(titleFontSize, FLT_MAX, 0.0f, shortLetter.c_str());
+            dl->AddText(
+                titleFont, titleFontSize,
+                ImVec2(tilePos.x + (tileSize - lSize.x) * 0.5f, tilePos.y + (tileSize - lSize.y) * 0.5f),
+                ToU32(Theme::TextPrimary, 1.0f), shortLetter.c_str());
+        }
+
+        ImFont* titleFont = g_FontBody ? g_FontBody : ImGui::GetFont();
+        float titleFontSize = titleFont ? titleFont->LegacySize : ImGui::GetFontSize();
+
+        // Primary title + status pill (clipped before right-aligned action buttons)
+        float textX = tileMax.x + 14.0f;
+        float textClipRight = rowStart.x + innerW - rightAreaW;
+        std::string displayTitle = volMeta.Label.empty()
+            ? ("Local Volume (" + VolumeDisplayName(vol) + ")")
+            : (WideToUtf8(volMeta.Label) + "  (" + VolumeDisplayName(vol) + ")");
+
+        ImFont* smallFont = g_FontSmall ? g_FontSmall : ImGui::GetFont();
+        float smallFontSize = smallFont ? smallFont->LegacySize : ImGui::GetFontSize();
+        float pillW = 20.0f + 6.4f + 6.0f + smallFont->CalcTextSizeA(smallFontSize, FLT_MAX, 0.0f, stateLabel).x;
+        float maxTitleW = (textClipRight - textX) - pillW - 14.0f;
+        if (maxTitleW < 60.0f) maxTitleW = 60.0f;
+
+        ImVec2 titleSz = titleFont->CalcTextSizeA(titleFontSize, FLT_MAX, 0.0f, displayTitle.c_str());
+        if (titleSz.x > maxTitleW)
+        {
+            displayTitle = VolumeDisplayName(vol);
+            titleSz = titleFont->CalcTextSizeA(titleFontSize, FLT_MAX, 0.0f, displayTitle.c_str());
+        }
+
+        dl->PushClipRect(ImVec2(textX, rowStart.y - 2.0f), ImVec2(textClipRight, rowStart.y + innerH + 2.0f), true);
+        dl->AddText(titleFont, titleFontSize, ImVec2(textX, rowStart.y + 1.0f), ToU32(Theme::TextPrimary, 1.0f), displayTitle.c_str());
+        DrawStatusPill(dl, ImVec2(textX + titleSz.x + 10.0f, rowStart.y + 0.0f), stateLabel, stateCol, 20.0f);
+
+        // Metadata line
+        std::string meta;
+        if (!volMeta.Fs.empty())
+            meta += WideToUtf8(volMeta.Fs);
+        if (volMeta.SizeBytes > 0)
+        {
+            if (!meta.empty()) meta += "  \xE2\x80\xA2  ";
+            meta += FormatBytes(volMeta.SizeBytes);
+        }
+        if (meta.empty())
+            meta = (vol.State == SentryOneStateProtectedLocked) ? "Encrypted volume - unlock to access" : "Block volume";
+
+        dl->AddText(smallFont, smallFontSize, ImVec2(textX, rowStart.y + 24.0f), ToU32(Theme::TextMuted, 1.0f), meta.c_str());
+        dl->PopClipRect();
+
+        // Right-aligned uniform buttons
+        const float btnH = 30.0f;
+        const float btnY = (innerH - btnH) * 0.5f;
+        if (vol.State == SentryOneStateUnprotected)
+        {
+            const float btnW = 92.0f;
+            ImGui::SetCursorPos(ImVec2(14.0f + innerW - btnW, 10.0f + btnY));
+            ImGui::BeginDisabled(isSysDrive);
+            if (StyledButton(isSysDrive ? "System" : "Protect", isSysDrive ? ButtonVariant::Ghost : ButtonVariant::Primary, ImVec2(btnW, btnH)))
+                SwitchToVolumeMode(AppMode::Protect, vol);
+            ImGui::EndDisabled();
+        }
+        else if (vol.State == SentryOneStateProtectedLocked)
+        {
+            const float btnW = 92.0f;
+            ImGui::SetCursorPos(ImVec2(14.0f + innerW - btnW, 10.0f + btnY));
+            if (StyledButton("Unlock", ButtonVariant::Primary, ImVec2(btnW, btnH)))
+                SwitchToVolumeMode(AppMode::Unlock, vol);
+        }
+        else
+        {
+            const float lockW = 72.0f;
+            const float unprotW = 96.0f;
+            const float gap = 8.0f;
+            ImGui::SetCursorPos(ImVec2(14.0f + innerW - (lockW + gap + unprotW), 10.0f + btnY));
+            ImGui::BeginDisabled(isSysDrive);
+            if (StyledButton("Lock", ButtonVariant::Secondary, ImVec2(lockW, btnH)))
             {
-                ImGui::PushID((int)vol.VolumeId);
-                std::string title = VolumeDisplayName(vol);
-                ImVec4 stateCol = ImVec4(0.60f, 0.65f, 0.72f, 1.00f);
-                if (vol.State == SentryOneStateProtectedLocked)
-                    stateCol = ImVec4(0.96f, 0.72f, 0.22f, 1.00f);
-                else if (vol.State == SentryOneStateProtectedUnlocked)
-                    stateCol = ImVec4(0.30f, 0.82f, 0.55f, 1.00f);
+                ExecuteLockVolume(vol);
+                listMutated = true;
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine(0.0f, gap);
+            if (StyledButton("Unprotect", ButtonVariant::DangerOutline, ImVec2(unprotW, btnH)))
+                SwitchToVolumeMode(AppMode::Unprotect, vol);
+        }
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(2);
+    ImGui::Dummy(ImVec2(0.0f, 6.0f));
+    ImGui::PopID();
+    return listMutated;
+}
 
-                ImGui::TextColored(ImVec4(0.95f, 0.96f, 0.98f, 1.00f), "%s", title.c_str());
-                ImGui::SameLine(130.0f);
-                ImGui::TextColored(stateCol, "%s", SentryClient::StateToLabel(vol.State));
+static void RenderManagerCard(float cardWidth, float cardHeight)
+{
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, Theme::BgCard);
+    ImGui::PushStyleColor(ImGuiCol_Border, Theme::Border);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 12.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 20.0f));
 
-                float btnX = cardWidth - 210.0f;
-                ImGui::SameLine(btnX);
-                bool isSysDrive = SentryClient::IsSystemDrive(vol.MountPoint);
-                if (vol.State == SentryOneStateUnprotected)
+    if (ImGui::BeginChild("##ManagerCard", ImVec2(cardWidth, cardHeight), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar))
+    {
+        float contentW = ImGui::GetContentRegionAvail().x;
+        ImVec2 topPos = ImGui::GetCursorPos();
+
+        RenderBrandHeader("AES-256-XTS Volume Encryption", true);
+
+        // Top-right header actions: Refresh + Advanced
+        const float refreshW = 84.0f;
+        const float advW = 96.0f;
+        const float btnGap = 8.0f;
+        const float btnH = 30.0f;
+        ImGui::SetCursorPos(ImVec2(topPos.x + contentW - (refreshW + btnGap + advW), topPos.y + 5.0f));
+        if (StyledButton("Refresh", ButtonVariant::Ghost, ImVec2(refreshW, btnH)))
+            RefreshVolumes();
+        ImGui::SameLine(0.0f, btnGap);
+        if (StyledButton("Advanced", ButtonVariant::Secondary, ImVec2(advW, btnH)))
+        {
+            g_App.Mode = AppMode::Advanced;
+            g_App.StatusMessage.clear();
+        }
+
+        ImGui::SetCursorPos(ImVec2(topPos.x, topPos.y + 50.0f));
+        ImGui::Separator();
+        ImGui::Dummy(ImVec2(0.0f, 8.0f));
+
+        // Reserve bottom space for status bar
+        float listHeight = ImGui::GetContentRegionAvail().y - 44.0f;
+        if (listHeight < 120.0f) listHeight = 120.0f;
+
+        if (!g_App.DriverConnected)
+        {
+            ImGui::BeginChild("##DriverNoticeArea", ImVec2(contentW, listHeight), ImGuiChildFlags_None);
+            ImVec4 noticeAccent = (g_App.DriverStatus == DriverInstallStatus::InstalledNeedsReboot)
+                ? Theme::Warning
+                : Theme::Danger;
+
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(noticeAccent.x, noticeAccent.y, noticeAccent.z, 0.08f));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(noticeAccent.x, noticeAccent.y, noticeAccent.z, 0.30f));
+            ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 9.0f);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f, 16.0f));
+
+            if (ImGui::BeginChild("##DriverBanner", ImVec2(contentW, 130.0f), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar))
+            {
+                if (g_App.DriverStatus == DriverInstallStatus::InstalledNeedsReboot)
                 {
-                    ImGui::BeginDisabled(isSysDrive);
-                    PushAccentButtonColors();
-                    if (ImGui::SmallButton(isSysDrive ? "System" : "Protect"))
-                        SwitchToVolumeMode(AppMode::Protect, vol);
-                    ImGui::PopStyleColor(3);
-                    ImGui::EndDisabled();
-                }
-                else if (vol.State == SentryOneStateProtectedLocked)
-                {
-                    PushAccentButtonColors();
-                    if (ImGui::SmallButton("Unlock"))
-                        SwitchToVolumeMode(AppMode::Unlock, vol);
-                    ImGui::PopStyleColor(3);
+                    ImGui::TextColored(Theme::Warning, "Restart Required to Activate SentryDrv");
+                    ImGui::Dummy(ImVec2(0.0f, 4.0f));
+                    ImGui::PushTextWrapPos(0.0f);
+                    if (g_FontSmall) ImGui::PushFont(g_FontSmall);
+                    ImGui::TextColored(Theme::TextSecondary,
+                        "SentryDrv is installed and registered in Volume UpperFilters, but Windows must be restarted before volumes can be managed.");
+                    if (g_FontSmall) ImGui::PopFont();
+                    ImGui::PopTextWrapPos();
                 }
                 else
                 {
-                    ImGui::BeginDisabled(isSysDrive);
-                    PushSecondaryButtonColors();
-                    if (ImGui::SmallButton("Lock"))
-                        ExecuteLockVolume(vol);
-                    ImGui::PopStyleColor(3);
-                    ImGui::EndDisabled();
-                    ImGui::SameLine();
-                    PushDangerButtonColors();
-                    if (ImGui::SmallButton("Unprotect"))
-                        SwitchToVolumeMode(AppMode::Unprotect, vol);
-                    ImGui::PopStyleColor(3);
+                    ImGui::TextColored(Theme::Danger, "SentryDrv Kernel Driver Not Active");
+                    ImGui::Dummy(ImVec2(0.0f, 4.0f));
+                    ImGui::PushTextWrapPos(0.0f);
+                    if (g_FontSmall) ImGui::PushFont(g_FontSmall);
+                    ImGui::TextColored(Theme::TextSecondary, "%s",
+                        SentryClient::FormatWin32Error(g_App.LastDriverError).c_str());
+                    if (g_FontSmall) ImGui::PopFont();
+                    ImGui::PopTextWrapPos();
+                    ImGui::Dummy(ImVec2(0.0f, 10.0f));
+                    if (StyledButton("Install SentryDrv (INF)", ButtonVariant::Primary, ImVec2(190.0f, 34.0f)))
+                        InstallDriverViaInf(g_MainHwnd, false);
                 }
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleVar(2);
+            ImGui::PopStyleColor(2);
+            ImGui::EndChild();
+        }
+        else if (g_App.Volumes.empty())
+        {
+            ImGui::BeginChild("##EmptyVolumes", ImVec2(contentW, listHeight), ImGuiChildFlags_None);
+            ImGui::Dummy(ImVec2(0.0f, 60.0f));
+            ImGui::TextColored(Theme::TextSecondary, "No mounted volumes reported by SentryDrv.");
+            ImGui::EndChild();
+        }
+        else
+        {
+            if (g_FontSmall) ImGui::PushFont(g_FontSmall);
+            ImGui::TextColored(Theme::TextMuted, "VOLUMES (%zu)", g_App.Volumes.size());
+            if (g_FontSmall) ImGui::PopFont();
+            ImGui::Dummy(ImVec2(0.0f, 2.0f));
 
-                ImGui::Separator();
-                ImGui::PopID();
+            float scrollH = listHeight - 24.0f;
+            EnsureVolumeIconsLoaded();
+            ImGui::BeginChild("##VolumeListScroll", ImVec2(contentW, scrollH), ImGuiChildFlags_None);
+            float rowW = ImGui::GetContentRegionAvail().x;
+            for (size_t i = 0; i < g_App.Volumes.size(); i++)
+            {
+                static const AppState::VolumeMeta kEmptyMeta;
+                const auto& volMeta = (i < g_App.VolumeMetas.size()) ? g_App.VolumeMetas[i] : kEmptyMeta;
+                if (RenderVolumeRow(g_App.Volumes[i], volMeta, rowW))
+                    break;
             }
             ImGui::EndChild();
         }
 
-        ImGui::Dummy(ImVec2(0.0f, 6.0f));
-        PushSecondaryButtonColors();
-        if (ImGui::Button("Install Explorer Extension"))
-            RegisterShellExtension(true);
-        ImGui::SameLine();
-        if (ImGui::Button("Uninstall Extension"))
-            RegisterShellExtension(false);
-        ImGui::PopStyleColor(3);
+        RenderStatusLine(contentW);
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(2);
+}
 
-        ImGui::Dummy(ImVec2(0.0f, 4.0f));
-        PushSecondaryButtonColors();
-        if (ImGui::Button("Reinstall Driver"))
-            InstallDriverViaInf(g_MainHwnd, true);
-        ImGui::PopStyleColor(3);
+static void RenderAdvancedCard(float cardWidth, float cardHeight)
+{
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, Theme::BgCard);
+    ImGui::PushStyleColor(ImGuiCol_Border, Theme::Border);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 12.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 20.0f));
 
-        RenderStatusLine();
+    if (ImGui::BeginChild("##AdvancedCard", ImVec2(cardWidth, cardHeight), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar))
+    {
+        float contentW = ImGui::GetContentRegionAvail().x;
+        ImVec2 topPos = ImGui::GetCursorPos();
+
+        RenderBrandHeader("Advanced Settings & Diagnostics", false);
+
+        // Top-right back button
+        const float backW = 104.0f;
+        ImGui::SetCursorPos(ImVec2(topPos.x + contentW - backW, topPos.y + 5.0f));
+        if (StyledButton("Volumes", ButtonVariant::Secondary, ImVec2(backW, 30.0f)))
+        {
+            g_App.Mode = AppMode::Manager;
+            g_App.StatusMessage.clear();
+            RefreshVolumes();
+        }
+
+        ImGui::SetCursorPos(ImVec2(topPos.x, topPos.y + 50.0f));
+        ImGui::Separator();
+        ImGui::Dummy(ImVec2(0.0f, 8.0f));
+
+        float bodyH = ImGui::GetContentRegionAvail().y - 44.0f;
+        if (bodyH < 140.0f) bodyH = 140.0f;
+
+        ImGui::BeginChild("##AdvancedScroll", ImVec2(contentW, bodyH), ImGuiChildFlags_None);
+        float innerW = ImGui::GetContentRegionAvail().x;
+
+        // Section 1: Kernel Driver
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, Theme::BgSurface);
+        ImGui::PushStyleColor(ImGuiCol_Border, Theme::BorderSubtle);
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 9.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f, 14.0f));
+
+        if (ImGui::BeginChild("##AdvDriverSection", ImVec2(innerW, 80.0f), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
+        {
+            float secW = ImGui::GetContentRegionAvail().x;
+            ImVec2 secTop = ImGui::GetCursorPos();
+
+            ImGui::TextColored(Theme::TextPrimary, "Kernel Driver (SentryDrv)");
+            ImGui::SetCursorPos(ImVec2(secTop.x, secTop.y + 24.0f));
+            if (g_FontSmall) ImGui::PushFont(g_FontSmall);
+            const char* drvDesc = "Status: Not installed";
+            ImVec4 drvCol = Theme::Danger;
+            if (g_App.DriverStatus == DriverInstallStatus::Connected)
+            {
+                drvDesc = "Status: Active and connected";
+                drvCol = Theme::Success;
+            }
+            else if (g_App.DriverStatus == DriverInstallStatus::InstalledNeedsReboot)
+            {
+                drvDesc = "Status: Installed (restart Windows to load)";
+                drvCol = Theme::Warning;
+            }
+            ImGui::TextColored(drvCol, "%s", drvDesc);
+            if (g_FontSmall) ImGui::PopFont();
+
+            const float btnW = 148.0f;
+            const float btnH = 32.0f;
+            ImGui::SetCursorPos(ImVec2(secTop.x + secW - btnW, secTop.y + 10.0f));
+            if (g_App.DriverStatus == DriverInstallStatus::NotInstalled)
+            {
+                if (StyledButton("Install Driver", ButtonVariant::Primary, ImVec2(btnW, btnH)))
+                    InstallDriverViaInf(g_MainHwnd, false);
+            }
+            else
+            {
+                if (StyledButton("Reinstall Driver", ButtonVariant::Secondary, ImVec2(btnW, btnH)))
+                    InstallDriverViaInf(g_MainHwnd, true);
+            }
+        }
+        ImGui::EndChild();
+        ImGui::Dummy(ImVec2(0.0f, 8.0f));
+
+        // Section 2: Windows Explorer Integration
+        if (ImGui::BeginChild("##AdvShellSection", ImVec2(innerW, 128.0f), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
+        {
+            ImGui::TextColored(Theme::TextPrimary, "File Explorer Integration");
+            ImGui::Dummy(ImVec2(0.0f, 2.0f));
+            ImGui::PushTextWrapPos(0.0f);
+            if (g_FontSmall) ImGui::PushFont(g_FontSmall);
+            ImGui::TextColored(Theme::TextMuted,
+                "Context menu actions, padlock icon overlays, and double-click unlock.");
+            if (g_FontSmall) ImGui::PopFont();
+            ImGui::PopTextWrapPos();
+            ImGui::Dummy(ImVec2(0.0f, 10.0f));
+
+            if (StyledButton("Install Explorer Integration", ButtonVariant::Primary, ImVec2(224.0f, 34.0f)))
+                RegisterShellExtension(true);
+            ImGui::SameLine(0.0f, 10.0f);
+            if (StyledButton("Uninstall Integration", ButtonVariant::DangerOutline, ImVec2(184.0f, 34.0f)))
+                RegisterShellExtension(false);
+        }
+        ImGui::EndChild();
+        ImGui::Dummy(ImVec2(0.0f, 8.0f));
+
+        // Section 3: Diagnostics & Crypto Log
+        float logCardH = g_App.ShowDebugPane ? 198.0f : 74.0f;
+        if (ImGui::BeginChild("##AdvLogSection", ImVec2(innerW, logCardH), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
+        {
+            float secW = ImGui::GetContentRegionAvail().x;
+            ImVec2 secTop = ImGui::GetCursorPos();
+
+            ImGui::TextColored(Theme::TextPrimary, "Diagnostics & Crypto Log");
+            if (g_FontSmall) ImGui::PushFont(g_FontSmall);
+            ImGui::TextColored(Theme::TextMuted, "%zu log event(s) captured this session", g_App.DebugLogs.size());
+            if (g_FontSmall) ImGui::PopFont();
+
+            const float toggleW = 98.0f;
+            const float clearW = 82.0f;
+            const float gap = 8.0f;
+            if (g_App.ShowDebugPane)
+            {
+                ImGui::SetCursorPos(ImVec2(secTop.x + secW - (clearW + gap + toggleW), secTop.y + 6.0f));
+                if (StyledButton("Clear", ButtonVariant::Ghost, ImVec2(clearW, 30.0f)))
+                    g_App.DebugLogs.clear();
+                ImGui::SameLine(0.0f, gap);
+                if (StyledButton("Hide Log", ButtonVariant::Secondary, ImVec2(toggleW, 30.0f)))
+                    g_App.ShowDebugPane = false;
+            }
+            else
+            {
+                ImGui::SetCursorPos(ImVec2(secTop.x + secW - toggleW, secTop.y + 6.0f));
+                if (StyledButton("Show Log", ButtonVariant::Secondary, ImVec2(toggleW, 30.0f)))
+                    g_App.ShowDebugPane = true;
+            }
+
+            if (g_App.ShowDebugPane)
+            {
+                ImGui::SetCursorPos(ImVec2(secTop.x, secTop.y + 46.0f));
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, Theme::BgLog);
+                ImGui::PushStyleColor(ImGuiCol_Border, Theme::BorderInput);
+                ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 7.0f);
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
+
+                if (ImGui::BeginChild("##LogScrollRegion", ImVec2(secW, 126.0f), ImGuiChildFlags_Borders))
+                {
+                    if (g_FontMono) ImGui::PushFont(g_FontMono);
+                    for (const auto& entry : g_App.DebugLogs)
+                    {
+                        if (entry.find("[WARN]") != std::string::npos || entry.find("[ERR]") != std::string::npos)
+                            ImGui::TextColored(ImVec4(0.96f, 0.55f, 0.35f, 1.00f), "%s", entry.c_str());
+                        else if (entry.find("[AUTH]") != std::string::npos)
+                            ImGui::TextColored(Theme::Success, "%s", entry.c_str());
+                        else if (entry.find("[DRV]") != std::string::npos || entry.find("[SHELL]") != std::string::npos)
+                            ImGui::TextColored(ImVec4(0.46f, 0.72f, 0.98f, 1.00f), "%s", entry.c_str());
+                        else
+                            ImGui::TextColored(Theme::TextSecondary, "%s", entry.c_str());
+                    }
+                    if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY())
+                        ImGui::SetScrollHereY(1.0f);
+                    if (g_FontMono) ImGui::PopFont();
+                }
+                ImGui::EndChild();
+                ImGui::PopStyleVar(2);
+                ImGui::PopStyleColor(2);
+            }
+        }
+        ImGui::EndChild();
+
+        ImGui::PopStyleVar(2);
+        ImGui::PopStyleColor(2);
+        ImGui::EndChild();
+
+        RenderStatusLine(contentW);
     }
     ImGui::EndChild();
     ImGui::PopStyleVar(3);
@@ -1033,72 +1900,501 @@ static void RenderManagerCard(float cardWidth, float cardHeight)
 
 static void RenderActionCard(float cardWidth, float cardHeight)
 {
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.110f, 0.122f, 0.149f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.200f, 0.224f, 0.275f, 1.00f));
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10.0f);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, Theme::BgCard);
+    ImGui::PushStyleColor(ImGuiCol_Border, Theme::Border);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 12.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28.0f, 24.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28.0f, 22.0f));
 
     if (ImGui::BeginChild("##AuthCard", ImVec2(cardWidth, cardHeight), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar))
     {
-        ImGui::TextColored(ImVec4(0.38f, 0.65f, 0.98f, 1.00f), "SentryOne");
-        ImGui::SameLine();
-        ImGui::TextDisabled("|  XTS-AES-256");
+        float contentW = ImGui::GetContentRegionAvail().x;
+        ImVec2 topPos = ImGui::GetCursorPos();
 
-        ImGui::SameLine(cardWidth - 88.0f);
-        PushSecondaryButtonColors();
-        if (ImGui::SmallButton("Volumes") && !g_App.MigrationRunning.load())
+        RenderBrandHeader("AES-256-XTS Volume Operation", false);
+
+        // Top-right button to open full Manager
+        const float volsW = 94.0f;
+        ImGui::SetCursorPos(ImVec2(topPos.x + contentW - volsW, topPos.y + 5.0f));
+        ImGui::BeginDisabled(g_App.MigrationRunning.load());
+        if (StyledButton("Volumes", ButtonVariant::Ghost, ImVec2(volsW, 30.0f)))
         {
             ScrubPasswords();
             g_App.Mode = AppMode::Manager;
             g_App.StatusMessage.clear();
             RefreshVolumes();
         }
-        ImGui::PopStyleColor(3);
+        ImGui::EndDisabled();
 
-        ImGui::Dummy(ImVec2(0.0f, 6.0f));
+        ImGui::SetCursorPos(ImVec2(topPos.x, topPos.y + 50.0f));
+        ImGui::Separator();
+        ImGui::Dummy(ImVec2(0.0f, 10.0f));
 
         if (!g_App.HasTargetVolume)
         {
-            ImGui::TextColored(ImVec4(0.96f, 0.38f, 0.38f, 1.00f), "Target volume not found.");
-            RenderStatusLine();
+            ImGui::TextColored(Theme::Danger, "Target volume not found.");
+            if (g_FontSmall) ImGui::PushFont(g_FontSmall);
+            ImGui::TextColored(Theme::TextSecondary, "Check that the drive is attached and SentryDrv is active.");
+            if (g_FontSmall) ImGui::PopFont();
+            ImGui::Dummy(ImVec2(0.0f, 12.0f));
+            if (StyledButton("Open Volume Manager", ButtonVariant::Secondary, ImVec2(contentW, 38.0f)))
+            {
+                g_App.Mode = AppMode::Manager;
+                g_App.StatusMessage.clear();
+                RefreshVolumes();
+            }
+            ImGui::Dummy(ImVec2(0.0f, 6.0f));
+            RenderStatusLine(contentW);
         }
         else
         {
             std::string volTitle = VolumeDisplayName(g_App.TargetVolume);
-            float contentWidth = ImGui::GetContentRegionAvail().x;
-            float toggleWidth = 58.0f;
-            float spacing = 8.0f;
+            const float toggleW = 68.0f;
+            const float spacing = 8.0f;
 
             if (g_App.Mode == AppMode::Unlock)
             {
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.96f, 0.98f, 1.00f));
-                ImGui::Text("Unlock Encrypted Volume %s", volTitle.c_str());
-                ImGui::PopStyleColor();
+                if (g_FontTitle) ImGui::PushFont(g_FontTitle);
+                ImGui::TextColored(Theme::TextPrimary, "Unlock Drive %s", volTitle.c_str());
+                if (g_FontTitle) ImGui::PopFont();
                 RenderVolumeSubtitle();
                 ImGui::Dummy(ImVec2(0.0f, 14.0f));
 
+                if (g_App.TargetVolume.State != SentryOneStateProtectedLocked)
+                {
+                    ImGui::PushTextWrapPos(0.0f);
+                    ImGui::TextColored(Theme::Warning,
+                        "This drive is not currently locked by SentryOne (%s).",
+                        SentryClient::StateToLabel(g_App.TargetVolume.State));
+                    ImGui::PopTextWrapPos();
+                    ImGui::Dummy(ImVec2(0.0f, 12.0f));
+                    if (StyledButton("Open Drive in Explorer", ButtonVariant::Primary, ImVec2(contentW, 38.0f)))
+                    {
+                        SentryClient::OpenDriveInExplorer(g_App.TargetVolume.MountPoint);
+                        if (g_App.LaunchedFromCli) g_App.ShouldQuit = true;
+                    }
+                }
+                else
+                {
+                    PushInputStyle();
+                    ImGui::SetNextItemWidth(contentW - toggleW - spacing);
+                    ImGuiInputTextFlags flags = ImGuiInputTextFlags_EnterReturnsTrue;
+                    if (!g_App.ShowPassword) flags |= ImGuiInputTextFlags_Password;
+                    bool submitted = ImGui::InputTextWithHint("##PassInput", "Enter volume passphrase...",
+                        g_App.Password, IM_ARRAYSIZE(g_App.Password), flags);
+                    PopInputStyle();
+
+                    ImGui::SameLine(0.0f, spacing);
+                    if (StyledButton(g_App.ShowPassword ? "Hide" : "Show", ButtonVariant::Secondary, ImVec2(toggleW, 36.0f)))
+                        g_App.ShowPassword = !g_App.ShowPassword;
+
+                    ImGui::Dummy(ImVec2(0.0f, 12.0f));
+                    if (StyledButton("Unlock Drive", ButtonVariant::Primary, ImVec2(contentW, 38.0f)) || submitted)
+                    {
+                        size_t len = std::strlen(g_App.Password);
+                        if (len == 0)
+                        {
+                            g_App.StatusMessage = "Passphrase cannot be empty.";
+                            g_App.StatusIsError = true;
+                            g_App.StatusIsSuccess = false;
+                            AddLog("[WARN] Empty passphrase rejected.");
+                        }
+                        else
+                        {
+                            DWORD err = ERROR_SUCCESS;
+                            AddLog("[AUTH] Deriving PBKDF2-HMAC-SHA256 key inside SentryDrv...");
+                            bool ok = SentryClient::UnlockVolume(g_App.TargetVolume.VolumeId, g_App.Password, len, &err);
+                            ScrubPasswords();
+
+                            if (ok)
+                            {
+                                SENTRYONE_VOLUME_INFO unlockedVol = g_App.TargetVolume;
+                                SentryClient::DismountVolume(unlockedVol, nullptr);
+                                g_App.TargetArg.clear();
+                                g_App.HasTargetVolume = false;
+                                g_App.ShowPassword = false;
+                                RefreshVolumes();
+                                SentryClient::NotifyShellDriveChanged(unlockedVol.MountPoint);
+                                g_App.StatusMessage = "Volume unlocked successfully.";
+                                g_App.StatusIsError = false;
+                                g_App.StatusIsSuccess = true;
+                                AddLog("[AUTH] Volume unlocked.");
+
+                                if (g_App.OpenAfterUnlock)
+                                {
+                                    SentryClient::OpenDriveInExplorer(unlockedVol.MountPoint);
+                                    g_App.ShouldQuit = true;
+                                }
+                                else if (g_App.LaunchedFromCli)
+                                {
+                                    g_App.ShouldQuit = true;
+                                }
+                                else
+                                {
+                                    g_App.Mode = AppMode::Manager;
+                                }
+                            }
+                            else
+                            {
+                                g_App.StatusMessage = SentryClient::FormatWin32Error(err);
+                                g_App.StatusIsError = true;
+                                g_App.StatusIsSuccess = false;
+                                AddLog("[ERR] Unlock failed: " + g_App.StatusMessage);
+                            }
+                        }
+                    }
+                }
+            }
+            else if (g_App.Mode == AppMode::Protect)
+            {
+                if (g_FontTitle) ImGui::PushFont(g_FontTitle);
+                ImGui::TextColored(Theme::TextPrimary, "Protect Drive %s", volTitle.c_str());
+                if (g_FontTitle) ImGui::PopFont();
+                RenderVolumeSubtitle();
+                ImGui::Dummy(ImVec2(0.0f, 6.0f));
+
+                bool isSysDrive = SentryClient::IsSystemDrive(g_App.TargetVolume.MountPoint);
+                bool busy = g_App.MigrationRunning.load();
+                if (isSysDrive)
+                {
+                    ImGui::TextColored(Theme::Danger, "Protecting the Windows system volume is blocked.");
+                }
+                else
+                {
+                    ImGui::BeginDisabled(busy);
+
+                    PushInputStyle();
+                    ImGui::SetNextItemWidth(contentW - toggleW - spacing);
+                    ImGuiInputTextFlags flags = g_App.ShowPassword ? 0 : ImGuiInputTextFlags_Password;
+                    ImGui::InputTextWithHint("##ProtectPass", "Choose a strong passphrase...",
+                        g_App.Password, IM_ARRAYSIZE(g_App.Password), flags);
+                    PopInputStyle();
+
+                    ImGui::SameLine(0.0f, spacing);
+                    if (StyledButton(g_App.ShowPassword ? "Hide" : "Show", ButtonVariant::Secondary, ImVec2(toggleW, 36.0f)))
+                        g_App.ShowPassword = !g_App.ShowPassword;
+
+                    PushInputStyle();
+                    ImGui::SetNextItemWidth(contentW);
+                    ImGui::InputTextWithHint("##ProtectConfirm", "Confirm passphrase...",
+                        g_App.ConfirmPassword, IM_ARRAYSIZE(g_App.ConfirmPassword), flags);
+                    PopInputStyle();
+
+                    ImGui::Dummy(ImVec2(0.0f, 2.0f));
+                    if (g_FontSmall) ImGui::PushFont(g_FontSmall);
+                    if (ImGui::RadioButton("Encrypt all non-zero data (safe after quick format)", g_App.EncryptAllNonZero))
+                        g_App.EncryptAllNonZero = true;
+                    if (ImGui::RadioButton("Encrypt used space only (faster for empty drives)", !g_App.EncryptAllNonZero))
+                        g_App.EncryptAllNonZero = false;
+                    if (g_FontSmall) ImGui::PopFont();
+
+                    ImGui::Dummy(ImVec2(0.0f, 4.0f));
+                    if (StyledButton(busy ? "Encrypting..." : "Encrypt & Protect Drive", ButtonVariant::Primary, ImVec2(contentW, 38.0f)))
+                    {
+                        size_t len = std::strlen(g_App.Password);
+                        if (len < 4)
+                        {
+                            g_App.StatusMessage = "Passphrase must be at least 4 characters.";
+                            g_App.StatusIsError = true;
+                            g_App.StatusIsSuccess = false;
+                        }
+                        else if (std::strcmp(g_App.Password, g_App.ConfirmPassword) != 0)
+                        {
+                            g_App.StatusMessage = "Passphrases do not match.";
+                            g_App.StatusIsError = true;
+                            g_App.StatusIsSuccess = false;
+                        }
+                        else
+                        {
+                            std::string pw(g_App.Password, len);
+                            ScrubPasswords();
+                            StartProtectMigration(g_App.TargetVolume, std::move(pw), g_App.EncryptAllNonZero);
+                        }
+                    }
+                    ImGui::EndDisabled();
+                }
+            }
+            else if (g_App.Mode == AppMode::Unprotect)
+            {
+                if (g_FontTitle) ImGui::PushFont(g_FontTitle);
+                ImGui::TextColored(Theme::TextPrimary, "Turn Off Protection on %s", volTitle.c_str());
+                if (g_FontTitle) ImGui::PopFont();
+                RenderVolumeSubtitle();
+                ImGui::Dummy(ImVec2(0.0f, 10.0f));
+
+                ImGui::PushTextWrapPos(0.0f);
+                ImGui::TextColored(Theme::Warning,
+                    "This decrypts the volume in-place, removes the dual AES-256-XTS tail headers, and restores plaintext access.");
+                ImGui::PopTextWrapPos();
+                ImGui::Dummy(ImVec2(0.0f, 10.0f));
+
+                bool busy = g_App.MigrationRunning.load();
+                ImGui::BeginDisabled(busy);
+                ImGui::Checkbox("I confirm I want to remove SentryOne encryption", &g_App.UnprotectConfirmed);
+                ImGui::Dummy(ImVec2(0.0f, 10.0f));
+
+                ImGui::BeginDisabled(!g_App.UnprotectConfirmed);
+                if (StyledButton(busy ? "Decrypting..." : "Confirm & Remove Protection", ButtonVariant::Danger, ImVec2(contentW, 38.0f)))
+                {
+                    StartUnprotectMigration(g_App.TargetVolume);
+                }
+                ImGui::EndDisabled();
+                ImGui::EndDisabled();
+            }
+            else if (g_App.Mode == AppMode::Lock)
+            {
+                if (g_FontTitle) ImGui::PushFont(g_FontTitle);
+                ImGui::TextColored(Theme::TextPrimary, "Lock Drive %s", volTitle.c_str());
+                if (g_FontTitle) ImGui::PopFont();
+                RenderVolumeSubtitle();
+                ImGui::Dummy(ImVec2(0.0f, 12.0f));
+
+                bool isSysDrive = SentryClient::IsSystemDrive(g_App.TargetVolume.MountPoint);
+                if (isSysDrive)
+                {
+                    ImGui::TextColored(Theme::Danger, "Locking the Windows system volume is blocked.");
+                }
+                else
+                {
+                    ImGui::PushTextWrapPos(0.0f);
+                    if (g_FontSmall) ImGui::PushFont(g_FontSmall);
+                    ImGui::TextColored(Theme::TextSecondary,
+                        "Locking dismounts this volume, scrubs its encryption key from kernel memory, and blocks all read/write access until unlocked.");
+                    if (g_FontSmall) ImGui::PopFont();
+                    ImGui::PopTextWrapPos();
+                    ImGui::Dummy(ImVec2(0.0f, 14.0f));
+
+                    if (StyledButton("Lock Drive Now", ButtonVariant::Primary, ImVec2(contentW, 38.0f)))
+                    {
+                        if (ExecuteLockVolume(g_App.TargetVolume))
+                        {
+                            if (g_App.LaunchedFromCli)
+                                g_App.ShouldQuit = true;
+                            else
+                                g_App.Mode = AppMode::Manager;
+                        }
+                    }
+                }
+            }
+
+            ImGui::Dummy(ImVec2(0.0f, 6.0f));
+            RenderStatusLine(contentW);
+        }
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(2);
+}
+
+static void GetDesiredClientSize(AppMode mode, UINT& outW, UINT& outH)
+{
+    switch (mode)
+    {
+    case AppMode::Unlock:
+        outW = 440;
+        outH = g_App.StatusMessage.empty() ? 222 : 268;
+        break;
+    case AppMode::Lock:
+        outW = 470;
+        outH = g_App.StatusMessage.empty() ? 370 : 400;
+        break;
+    case AppMode::Unprotect:
+        outW = 500;
+        outH = g_App.StatusMessage.empty() ? 425 : 455;
+        break;
+    case AppMode::Protect:
+        outW = 520;
+        outH = g_App.StatusMessage.empty() ? 504 : 536;
+        break;
+    case AppMode::Manager:
+    case AppMode::Advanced:
+    default:
+        outW = 720;
+        outH = 520;
+        break;
+    }
+}
+
+static void SyncWindowSizeForMode()
+{
+    UINT desiredW = 0, desiredH = 0;
+    GetDesiredClientSize(g_App.Mode, desiredW, desiredH);
+    if (!g_MainHwnd || (desiredW == g_WinWidth && desiredH == g_WinHeight))
+        return;
+
+    RECT curRect = {};
+    if (!GetWindowRect(g_MainHwnd, &curRect))
+        return;
+    int cx = (curRect.left + curRect.right) / 2;
+    int cy = (curRect.top + curRect.bottom) / 2;
+
+    DWORD style = (DWORD)GetWindowLongPtrW(g_MainHwnd, GWL_STYLE);
+    RECT targetRect = { 0, 0, (LONG)desiredW, (LONG)desiredH };
+    AdjustWindowRect(&targetRect, style, FALSE);
+    int newW = targetRect.right - targetRect.left;
+    int newH = targetRect.bottom - targetRect.top;
+    int newX = cx - newW / 2;
+    int newY = cy - newH / 2;
+
+    HMONITOR hMon = MonitorFromWindow(g_MainHwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = { sizeof(mi) };
+    if (GetMonitorInfoW(hMon, &mi))
+    {
+        if (newX < mi.rcWork.left) newX = mi.rcWork.left;
+        if (newY < mi.rcWork.top) newY = mi.rcWork.top;
+        if (newX + newW > mi.rcWork.right) newX = mi.rcWork.right - newW;
+        if (newY + newH > mi.rcWork.bottom) newY = mi.rcWork.bottom - newH;
+    }
+
+    g_WinWidth = desiredW;
+    g_WinHeight = desiredH;
+    SetWindowPos(g_MainHwnd, nullptr, newX, newY, newW, newH, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void RenderAlertBanner(float width, const char* msg, const ImVec4& accent)
+{
+    ImFont* font = g_FontSmall ? g_FontSmall : ImGui::GetFont();
+    float fontSize = font ? font->LegacySize : ImGui::GetFontSize();
+    float wrapW = width - 26.0f;
+    ImVec2 textSize = font->CalcTextSizeA(fontSize, FLT_MAX, wrapW, msg);
+    float barH = textSize.y + 14.0f;
+    if (barH < 30.0f) barH = 30.0f;
+
+    ImVec2 pos = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + barH), ToU32(accent, 0.12f), 7.0f);
+    dl->AddRect(pos, ImVec2(pos.x + width, pos.y + barH), ToU32(accent, 0.34f), 7.0f, 0, 1.0f);
+    dl->AddRectFilled(ImVec2(pos.x + 1.0f, pos.y + 5.0f), ImVec2(pos.x + 4.0f, pos.y + barH - 5.0f), ToU32(accent, 0.95f), 2.0f);
+    dl->AddText(font, fontSize, ImVec2(pos.x + 14.0f, pos.y + (barH - textSize.y) * 0.5f), ToU32(accent, 1.0f), msg, nullptr, wrapW);
+    ImGui::Dummy(ImVec2(width, barH));
+}
+
+static void RenderUnlockCard(float cardWidth, float cardHeight)
+{
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, Theme::BgCard);
+    ImGui::PushStyleColor(ImGuiCol_Border, Theme::Border);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 12.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 16.0f));
+
+    if (ImGui::BeginChild("##UnlockCard", ImVec2(cardWidth, cardHeight), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
+    {
+        float contentW = ImGui::GetContentRegionAvail().x;
+        ImVec2 topPos = ImGui::GetCursorPos();
+
+        if (!g_App.HasTargetVolume)
+        {
+            ImGui::TextColored(Theme::Danger, "Target volume not found.");
+            if (!g_App.StatusMessage.empty())
+            {
+                ImGui::Dummy(ImVec2(0.0f, 6.0f));
+                RenderAlertBanner(contentW, g_App.StatusMessage.c_str(), Theme::Danger);
+            }
+            ImGui::Dummy(ImVec2(0.0f, 12.0f));
+            if (StyledButton("Open Volume Manager", ButtonVariant::Secondary, ImVec2(contentW, 36.0f)))
+            {
+                g_App.Mode = AppMode::Manager;
+                g_App.StatusMessage.clear();
+                RefreshVolumes();
+            }
+        }
+        else
+        {
+            std::string volTitle = VolumeDisplayName(g_App.TargetVolume);
+            ID3D11ShaderResourceView* iconSrv = FindVolumeIcon(g_App.TargetVolume);
+            ImVec2 headerScreen = ImGui::GetCursorScreenPos();
+
+            if (iconSrv)
+            {
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                dl->AddImage((ImTextureID)(intptr_t)iconSrv, ImVec2(headerScreen.x, headerScreen.y + 4.0f), ImVec2(headerScreen.x + 32.0f, headerScreen.y + 36.0f));
+                ImVec2 badgeCenter(headerScreen.x + 29.0f, headerScreen.y + 33.0f);
+                dl->AddCircleFilled(badgeCenter, 5.8f, ToU32(Theme::BgCard, 1.0f));
+                dl->AddCircleFilled(badgeCenter, 4.0f, ToU32(Theme::Warning, 1.0f));
+            }
+            else if (g_AppIconSrv)
+            {
+                ImGui::GetWindowDrawList()->AddImage(
+                    (ImTextureID)(intptr_t)g_AppIconSrv,
+                    ImVec2(headerScreen.x, headerScreen.y + 5.0f),
+                    ImVec2(headerScreen.x + 30.0f, headerScreen.y + 35.0f));
+            }
+            else
+            {
+                DrawShieldLogo(ImVec2(headerScreen.x, headerScreen.y + 6.0f), 28.0f);
+            }
+
+            float titleX = topPos.x + 42.0f;
+            ImGui::SetCursorPos(ImVec2(titleX, topPos.y));
+            if (g_FontTitle) ImGui::PushFont(g_FontTitle);
+            ImGui::TextColored(Theme::TextPrimary, "Unlock %s", volTitle.c_str());
+            if (g_FontTitle) ImGui::PopFont();
+
+            ImGui::SetCursorPos(ImVec2(titleX, topPos.y + 23.0f));
+            RenderVolumeSubtitle();
+
+            const float volsW = 82.0f;
+            ImGui::SetCursorPos(ImVec2(topPos.x + contentW - volsW, topPos.y + 4.0f));
+            if (StyledButton("Volumes", ButtonVariant::Ghost, ImVec2(volsW, 28.0f)))
+            {
+                ScrubPasswords();
+                g_App.Mode = AppMode::Manager;
+                g_App.StatusMessage.clear();
+                RefreshVolumes();
+            }
+
+            ImGui::SetCursorPos(ImVec2(topPos.x, topPos.y + 50.0f));
+
+            // Show error / status banner AT THE TOP above the password input
+            if (!g_App.StatusMessage.empty())
+            {
+                ImVec4 accent = g_App.StatusIsError
+                    ? Theme::Danger
+                    : (g_App.StatusIsSuccess ? Theme::Success : Theme::Warning);
+                RenderAlertBanner(contentW, g_App.StatusMessage.c_str(), accent);
+                ImGui::Dummy(ImVec2(0.0f, 8.0f));
+            }
+
+            if (g_App.TargetVolume.State != SentryOneStateProtectedLocked)
+            {
+                ImGui::PushTextWrapPos(0.0f);
+                ImGui::TextColored(Theme::Warning,
+                    "This drive is not currently locked (%s).",
+                    SentryClient::StateToLabel(g_App.TargetVolume.State));
+                ImGui::PopTextWrapPos();
+                ImGui::Dummy(ImVec2(0.0f, 12.0f));
+                if (StyledButton("Open Drive in Explorer", ButtonVariant::Primary, ImVec2(contentW, 38.0f)))
+                {
+                    SentryClient::OpenDriveInExplorer(g_App.TargetVolume.MountPoint);
+                    if (g_App.LaunchedFromCli) g_App.ShouldQuit = true;
+                }
+            }
+            else
+            {
+                const float toggleW = 68.0f;
+                const float spacing = 8.0f;
+
                 PushInputStyle();
-                ImGui::SetNextItemWidth(contentWidth - toggleWidth - spacing);
+                ImGui::SetNextItemWidth(contentW - toggleW - spacing);
                 ImGuiInputTextFlags flags = ImGuiInputTextFlags_EnterReturnsTrue;
                 if (!g_App.ShowPassword) flags |= ImGuiInputTextFlags_Password;
                 bool submitted = ImGui::InputTextWithHint("##PassInput", "Enter volume passphrase...",
                     g_App.Password, IM_ARRAYSIZE(g_App.Password), flags);
-                ImGui::SameLine(0.0f, spacing);
-                PushSecondaryButtonColors();
-                if (ImGui::Button(g_App.ShowPassword ? "Hide" : "Show", ImVec2(toggleWidth, 0.0f)))
-                    g_App.ShowPassword = !g_App.ShowPassword;
-                ImGui::PopStyleColor(3);
+                PopInputStyle();
 
-                ImGui::Dummy(ImVec2(0.0f, 12.0f));
-                PushAccentButtonColors();
-                if (ImGui::Button("Unlock Drive", ImVec2(contentWidth, 36.0f)) || submitted)
+                ImGui::SameLine(0.0f, spacing);
+                if (StyledButton(g_App.ShowPassword ? "Hide" : "Show", ButtonVariant::Secondary, ImVec2(toggleW, 36.0f)))
+                    g_App.ShowPassword = !g_App.ShowPassword;
+
+                ImGui::Dummy(ImVec2(0.0f, 10.0f));
+                if (StyledButton("Unlock Drive", ButtonVariant::Primary, ImVec2(contentW, 38.0f)) || submitted)
                 {
                     size_t len = std::strlen(g_App.Password);
                     if (len == 0)
                     {
                         g_App.StatusMessage = "Passphrase cannot be empty.";
                         g_App.StatusIsError = true;
+                        g_App.StatusIsSuccess = false;
                         AddLog("[WARN] Empty passphrase rejected.");
                     }
                     else
@@ -1145,113 +2441,7 @@ static void RenderActionCard(float cardWidth, float cardHeight)
                         }
                     }
                 }
-                ImGui::PopStyleColor(3);
-                PopInputStyle();
             }
-            else if (g_App.Mode == AppMode::Protect)
-            {
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.96f, 0.98f, 1.00f));
-                ImGui::Text("Protect Volume %s", volTitle.c_str());
-                ImGui::PopStyleColor();
-                RenderVolumeSubtitle();
-                ImGui::Dummy(ImVec2(0.0f, 10.0f));
-
-                bool busy = g_App.MigrationRunning.load();
-                ImGui::BeginDisabled(busy);
-                PushInputStyle();
-                ImGui::SetNextItemWidth(contentWidth - toggleWidth - spacing);
-                ImGuiInputTextFlags flags = g_App.ShowPassword ? 0 : ImGuiInputTextFlags_Password;
-                ImGui::InputTextWithHint("##ProtectPass", "Choose a strong passphrase...",
-                    g_App.Password, IM_ARRAYSIZE(g_App.Password), flags);
-                ImGui::SameLine(0.0f, spacing);
-                PushSecondaryButtonColors();
-                if (ImGui::Button(g_App.ShowPassword ? "Hide" : "Show", ImVec2(toggleWidth, 0.0f)))
-                    g_App.ShowPassword = !g_App.ShowPassword;
-                ImGui::PopStyleColor(3);
-
-                ImGui::Dummy(ImVec2(0.0f, 6.0f));
-                ImGui::SetNextItemWidth(contentWidth);
-                ImGui::InputTextWithHint("##ProtectConfirm", "Confirm passphrase...",
-                    g_App.ConfirmPassword, IM_ARRAYSIZE(g_App.ConfirmPassword), flags);
-
-                ImGui::Dummy(ImVec2(0.0f, 8.0f));
-                if (ImGui::RadioButton("Encrypt all non-zero data (safe after quick format)", g_App.EncryptAllNonZero))
-                    g_App.EncryptAllNonZero = true;
-                if (ImGui::RadioButton("Encrypt used space only (faster for empty drives)", !g_App.EncryptAllNonZero))
-                    g_App.EncryptAllNonZero = false;
-
-                ImGui::Dummy(ImVec2(0.0f, 10.0f));
-                PushAccentButtonColors();
-                if (ImGui::Button(busy ? "Encrypting..." : "Encrypt & Protect Drive", ImVec2(contentWidth, 36.0f)))
-                {
-                    size_t len = std::strlen(g_App.Password);
-                    if (len < 4)
-                    {
-                        g_App.StatusMessage = "Passphrase must be at least 4 characters.";
-                        g_App.StatusIsError = true;
-                    }
-                    else if (std::strcmp(g_App.Password, g_App.ConfirmPassword) != 0)
-                    {
-                        g_App.StatusMessage = "Passphrases do not match.";
-                        g_App.StatusIsError = true;
-                    }
-                    else
-                    {
-                        std::string pw(g_App.Password, len);
-                        ScrubPasswords();
-                        StartProtectMigration(g_App.TargetVolume, std::move(pw), g_App.EncryptAllNonZero);
-                    }
-                }
-                ImGui::PopStyleColor(3);
-                PopInputStyle();
-                ImGui::EndDisabled();
-            }
-            else if (g_App.Mode == AppMode::Unprotect)
-            {
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.96f, 0.98f, 1.00f));
-                ImGui::Text("Turn Off Protection on %s", volTitle.c_str());
-                ImGui::PopStyleColor();
-                RenderVolumeSubtitle();
-                ImGui::Dummy(ImVec2(0.0f, 12.0f));
-
-                ImGui::PushTextWrapPos(0.0f);
-                ImGui::TextColored(ImVec4(0.96f, 0.72f, 0.22f, 1.00f),
-                    "This decrypts the volume in-place, removes the dual AES-256-XTS tail headers, and restores plaintext access.");
-                ImGui::PopTextWrapPos();
-                ImGui::Dummy(ImVec2(0.0f, 10.0f));
-
-                bool busy = g_App.MigrationRunning.load();
-                ImGui::BeginDisabled(busy);
-                ImGui::Checkbox("I confirm I want to remove SentryOne encryption", &g_App.UnprotectConfirmed);
-                ImGui::Dummy(ImVec2(0.0f, 10.0f));
-
-                ImGui::BeginDisabled(!g_App.UnprotectConfirmed);
-                PushDangerButtonColors();
-                if (ImGui::Button(busy ? "Decrypting..." : "Confirm & Remove Protection", ImVec2(contentWidth, 36.0f)))
-                {
-                    StartUnprotectMigration(g_App.TargetVolume);
-                }
-                ImGui::PopStyleColor(3);
-                ImGui::EndDisabled();
-                ImGui::EndDisabled();
-            }
-            else if (g_App.Mode == AppMode::Lock)
-            {
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.96f, 0.98f, 1.00f));
-                ImGui::Text("Lock Volume %s", volTitle.c_str());
-                ImGui::PopStyleColor();
-                RenderVolumeSubtitle();
-                ImGui::Dummy(ImVec2(0.0f, 14.0f));
-
-                PushAccentButtonColors();
-                if (ImGui::Button("Lock Drive Now", ImVec2(contentWidth, 36.0f)))
-                {
-                    ExecuteLockVolume(g_App.TargetVolume);
-                }
-                ImGui::PopStyleColor(3);
-            }
-
-            RenderStatusLine();
         }
     }
     ImGui::EndChild();
@@ -1262,6 +2452,7 @@ static void RenderActionCard(float cardWidth, float cardHeight)
 static void RenderSentryWindow()
 {
     PollMigrationCompletion();
+    SyncWindowSizeForMode();
 
     const float winW = (float)g_WinWidth;
     const float winH = (float)g_WinHeight;
@@ -1276,76 +2467,38 @@ static void RenderSentryWindow()
         | ImGuiWindowFlags_NoBringToFrontOnFocus
         | ImGuiWindowFlags_NoScrollbar;
 
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.075f, 0.082f, 0.102f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, Theme::BgApp);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
 
     if (ImGui::Begin("##MainBackground", nullptr, bgFlags))
     {
-        float debugHeight = g_App.ShowDebugPane ? 150.0f : 0.0f;
-        float availHeight = winH - debugHeight;
-
-        float cardWidth = (g_App.Mode == AppMode::Manager)
-            ? 590.0f
-            : (g_App.Mode == AppMode::Protect ? 500.0f : 460.0f);
-        float cardHeight = (g_App.Mode == AppMode::Manager)
-            ? 385.0f
-            : (g_App.Mode == AppMode::Protect ? 375.0f : 315.0f);
-        ImVec2 cardPos((winW - cardWidth) * 0.5f, (availHeight - cardHeight) * 0.5f - 10.0f);
-        if (cardPos.y < 16.0f) cardPos.y = 16.0f;
-        ImGui::SetCursorPos(cardPos);
-
-        if (g_App.Mode == AppMode::Manager)
-            RenderManagerCard(cardWidth, cardHeight);
-        else
-            RenderActionCard(cardWidth, cardHeight);
-
-        // Debug log toggle button
-        float toggleW = 115.0f;
-        float toggleH = 26.0f;
-        float margin = 12.0f;
-        ImGui::SetCursorPos(ImVec2(winW - toggleW - margin, winH - toggleH - margin - debugHeight));
-
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.13f, 0.14f, 0.18f, 0.95f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.19f, 0.21f, 0.26f, 1.00f));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 5.0f);
-        if (ImGui::Button(g_App.ShowDebugPane ? "Hide Debug" : "Debug Log", ImVec2(toggleW, toggleH)))
-            g_App.ShowDebugPane = !g_App.ShowDebugPane;
-        ImGui::PopStyleVar();
-        ImGui::PopStyleColor(2);
-
-        if (g_App.ShowDebugPane)
+        if (g_App.Mode == AppMode::Unlock)
         {
-            ImGui::SetCursorPos(ImVec2(0.0f, winH - debugHeight));
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.050f, 0.055f, 0.070f, 1.00f));
-            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.180f, 0.200f, 0.250f, 1.00f));
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 10.0f));
-
-            if (ImGui::BeginChild("##DebugPane", ImVec2(winW, debugHeight), ImGuiChildFlags_Borders))
-            {
-                ImGui::TextColored(ImVec4(0.38f, 0.65f, 0.98f, 1.00f), "DIAGNOSTICS & CRYPTO LOG");
-                ImGui::SameLine(winW - 92.0f);
-                if (ImGui::SmallButton("Clear Log"))
-                    g_App.DebugLogs.clear();
-
-                ImGui::Separator();
-                ImGui::BeginChild("##LogScrollRegion", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None);
-                for (const auto& entry : g_App.DebugLogs)
-                {
-                    if (entry.find("[WARN]") != std::string::npos || entry.find("[ERR]") != std::string::npos)
-                        ImGui::TextColored(ImVec4(0.96f, 0.55f, 0.35f, 1.00f), "%s", entry.c_str());
-                    else if (entry.find("[AUTH]") != std::string::npos)
-                        ImGui::TextColored(ImVec4(0.35f, 0.82f, 0.58f, 1.00f), "%s", entry.c_str());
-                    else
-                        ImGui::TextColored(ImVec4(0.68f, 0.72f, 0.80f, 1.00f), "%s", entry.c_str());
-                }
-                if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY())
-                    ImGui::SetScrollHereY(1.0f);
-                ImGui::EndChild();
-            }
-            ImGui::EndChild();
-            ImGui::PopStyleVar();
-            ImGui::PopStyleColor(2);
+            float cardW = winW - 28.0f;
+            float cardH = winH - 24.0f;
+            ImGui::SetCursorPos(ImVec2(14.0f, 12.0f));
+            RenderUnlockCard(cardW, cardH);
+        }
+        else if (g_App.Mode == AppMode::Manager || g_App.Mode == AppMode::Advanced)
+        {
+            float cardW = winW - 44.0f;
+            float cardH = winH - 40.0f;
+            if (cardW > 676.0f) cardW = 676.0f;
+            if (cardH > 480.0f) cardH = 480.0f;
+            ImVec2 cardPos((winW - cardW) * 0.5f, (winH - cardH) * 0.5f);
+            ImGui::SetCursorPos(cardPos);
+            if (g_App.Mode == AppMode::Manager)
+                RenderManagerCard(cardW, cardH);
+            else
+                RenderAdvancedCard(cardW, cardH);
+        }
+        else
+        {
+            float cardW = winW - 36.0f;
+            float cardH = winH - 32.0f;
+            ImGui::SetCursorPos(ImVec2(18.0f, 16.0f));
+            RenderActionCard(cardW, cardH);
         }
     }
     ImGui::End();
@@ -1406,12 +2559,6 @@ static bool ParseCommandLine(PWSTR cmdLine, int& outExitCode)
             g_App.LaunchedFromCli = true;
             g_App.Mode = AppMode::Lock;
             g_App.TargetArg = argv[2];
-            RefreshVolumes();
-            if (g_App.HasTargetVolume && ExecuteLockVolume(g_App.TargetVolume))
-            {
-                LocalFree(argv);
-                return false;
-            }
         }
         else if (_wcsicmp(cmd.c_str(), L"--open") == 0 && argc >= 3)
         {
@@ -1474,28 +2621,52 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
         }
     }
 
+    HICON hIconBig = (HICON)LoadImageW(
+        hInstance, MAKEINTRESOURCEW(IDI_SENTRY_APP), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
+    HICON hIconSm = (HICON)LoadImageW(
+        hInstance, MAKEINTRESOURCEW(IDI_SENTRY_APP), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+
     WNDCLASSEXW wc = {
         sizeof(wc), CS_CLASSDC, WndProc, 0L, 0L,
-        hInstance, nullptr, nullptr, nullptr, nullptr,
-        L"SentryOneGuiClass", nullptr
+        hInstance, hIconBig, nullptr, nullptr, nullptr,
+        L"SentryOneGuiClass", hIconSm
     };
     ::RegisterClassExW(&wc);
+
+    GetDesiredClientSize(g_App.Mode, g_WinWidth, g_WinHeight);
 
     RECT rc = { 0, 0, (LONG)g_WinWidth, (LONG)g_WinHeight };
     DWORD style = WS_OVERLAPPEDWINDOW & ~WS_THICKFRAME & ~WS_MAXIMIZEBOX;
     AdjustWindowRect(&rc, style, FALSE);
+    int winOuterW = rc.right - rc.left;
+    int winOuterH = rc.bottom - rc.top;
+
+    RECT workArea = {};
+    int posX = CW_USEDEFAULT;
+    int posY = CW_USEDEFAULT;
+    if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0))
+    {
+        posX = workArea.left + ((workArea.right - workArea.left) - winOuterW) / 2;
+        posY = workArea.top + ((workArea.bottom - workArea.top) - winOuterH) / 2;
+    }
 
     g_MainHwnd = ::CreateWindowW(
         wc.lpszClassName, L"SentryOne",
         style,
-        CW_USEDEFAULT, CW_USEDEFAULT,
-        rc.right - rc.left, rc.bottom - rc.top,
+        posX, posY,
+        winOuterW, winOuterH,
         nullptr, nullptr, wc.hInstance, nullptr
     );
 
-    COLORREF captionColor = RGB(30, 30, 30);
+    BOOL darkMode = TRUE;
+    DwmSetWindowAttribute(g_MainHwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkMode, sizeof(darkMode));
+    DWORD cornerPref = 2; // DWMWCP_ROUND
+    DwmSetWindowAttribute(g_MainHwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(cornerPref));
+    COLORREF captionColor = RGB(14, 17, 23);
     DwmSetWindowAttribute(g_MainHwnd, DWMWA_CAPTION_COLOR, &captionColor, sizeof(captionColor));
-    COLORREF textColor = RGB(255, 255, 255);
+    COLORREF textColor = RGB(240, 246, 252);
     DwmSetWindowAttribute(g_MainHwnd, DWMWA_TEXT_COLOR, &textColor, sizeof(textColor));
 
     if (!CreateDeviceD3D(g_MainHwnd))
@@ -1505,6 +2676,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
         return 1;
     }
 
+    if (hIconBig) ::SendMessageW(g_MainHwnd, WM_SETICON, ICON_BIG, (LPARAM)hIconBig);
+    if (hIconSm)  ::SendMessageW(g_MainHwnd, WM_SETICON, ICON_SMALL, (LPARAM)hIconSm);
+    LoadAppIconTexture(hInstance);
+
     ::ShowWindow(g_MainHwnd, nShowCmd);
     ::UpdateWindow(g_MainHwnd);
 
@@ -1512,14 +2687,25 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    ImFont* font = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\seguisb.ttf", std::floor(17.0f));
-    if (!font) io.Fonts->AddFontDefault();
+    io.IniFilename = nullptr;
 
-    ImGui::StyleColorsDark();
+    g_FontBody = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\seguisb.ttf", 16.0f);
+    if (!g_FontBody) g_FontBody = io.Fonts->AddFontDefault();
+
+    g_FontTitle = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeuib.ttf", 20.0f);
+    if (!g_FontTitle) g_FontTitle = g_FontBody;
+
+    g_FontSmall = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 13.5f);
+    if (!g_FontSmall) g_FontSmall = g_FontBody;
+
+    g_FontMono = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\consola.ttf", 13.0f);
+    if (!g_FontMono) g_FontMono = g_FontSmall;
+
+    ApplySentryTheme();
     ImGui_ImplWin32_Init(g_MainHwnd);
     ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
 
-    float clearColor[4] = { 0.075f, 0.082f, 0.102f, 1.00f };
+    float clearColor[4] = { Theme::BgApp.x, Theme::BgApp.y, Theme::BgApp.z, 1.00f };
 
     bool done = false;
     while (!done && !g_App.ShouldQuit)
@@ -1561,6 +2747,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
 
     ScrubPasswords();
 
+    ClearVolumeIcons();
+    ClearAppIconTexture();
+
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
@@ -1568,6 +2757,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
     CleanupDeviceD3D();
     ::DestroyWindow(g_MainHwnd);
     ::UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    if (hIconBig) DestroyIcon(hIconBig);
+    if (hIconSm)  DestroyIcon(hIconSm);
 
     return 0;
 }

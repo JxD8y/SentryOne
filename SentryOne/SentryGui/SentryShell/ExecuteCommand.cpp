@@ -1,13 +1,20 @@
 #include "SentryShell.h"
+#include "../DriverClient.h"
 #include <shlwapi.h>
 #include <strsafe.h>
 
-class CSentryExecuteCommand final : public IExecuteCommand, public IObjectWithSelection, public IInitializeCommand
+class CSentryExecuteCommand final
+    : public IExecuteCommand
+    , public IObjectWithSelection
+    , public IInitializeCommand
+    , public IObjectWithSite
 {
 public:
     CSentryExecuteCommand()
         : m_RefCount(1)
         , m_Selection(nullptr)
+        , m_Site(nullptr)
+        , m_KeyState(0)
     {
         DllAddRef();
     }
@@ -18,6 +25,11 @@ public:
         {
             m_Selection->Release();
             m_Selection = nullptr;
+        }
+        if (m_Site)
+        {
+            m_Site->Release();
+            m_Site = nullptr;
         }
         DllRelease();
     }
@@ -33,6 +45,8 @@ public:
             *ppv = static_cast<IObjectWithSelection*>(this);
         else if (IsEqualIID(riid, IID_IInitializeCommand))
             *ppv = static_cast<IInitializeCommand*>(this);
+        else if (IsEqualIID(riid, IID_IObjectWithSite))
+            *ppv = static_cast<IObjectWithSite*>(this);
         else
             return E_NOINTERFACE;
 
@@ -60,6 +74,25 @@ public:
         return S_OK;
     }
 
+    // IObjectWithSite
+    STDMETHODIMP SetSite(IUnknown* pUnkSite) override
+    {
+        if (pUnkSite)
+            pUnkSite->AddRef();
+        if (m_Site)
+            m_Site->Release();
+        m_Site = pUnkSite;
+        return S_OK;
+    }
+
+    STDMETHODIMP GetSite(REFIID riid, void** ppvSite) override
+    {
+        if (!ppvSite) return E_POINTER;
+        *ppvSite = nullptr;
+        if (!m_Site) return E_FAIL;
+        return m_Site->QueryInterface(riid, ppvSite);
+    }
+
     // IObjectWithSelection
     STDMETHODIMP SetSelection(IShellItemArray* psia) override
     {
@@ -80,7 +113,7 @@ public:
     }
 
     // IExecuteCommand
-    STDMETHODIMP SetKeyState(DWORD grfKeyState) override { UNREFERENCED_PARAMETER(grfKeyState); return S_OK; }
+    STDMETHODIMP SetKeyState(DWORD grfKeyState) override { m_KeyState = grfKeyState; return S_OK; }
     STDMETHODIMP SetParameters(LPCWSTR pszParameters) override { UNREFERENCED_PARAMETER(pszParameters); return S_OK; }
     STDMETHODIMP SetPosition(POINT pt) override { UNREFERENCED_PARAMETER(pt); return S_OK; }
     STDMETHODIMP SetShowWindow(int nShow) override { UNREFERENCED_PARAMETER(nShow); return S_OK; }
@@ -103,23 +136,31 @@ public:
                 continue;
 
             LPWSTR path = nullptr;
-            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path)
+            if ((SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) ||
+                 SUCCEEDED(item->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &path))) && path)
             {
                 WCHAR root[4];
                 if (IsDriveRootPath(path, root))
                 {
-                    SENTRYONE_VOLUME_STATE state = SentryOneStateUnprotected;
-                    GetCachedDriveState(root, state, true);
-
-                    if (state == SentryOneStateProtectedLocked)
+                    if (SentryClient::IsSystemDrive(root))
                     {
-                        WCHAR args[64];
-                        StringCchPrintfW(args, ARRAYSIZE(args), L"--unlock %s --open-after", root);
-                        LaunchSentryGui(args, true);
+                        OpenDriveInPlaceOrFallback(item, root);
                     }
                     else
                     {
-                        OpenDriveNormally(root);
+                        SENTRYONE_VOLUME_STATE state = SentryOneStateUnprotected;
+                        ResolveDriveStateFast(root, root, state);
+
+                        if (state == SentryOneStateProtectedLocked)
+                        {
+                            WCHAR args[64];
+                            StringCchPrintfW(args, ARRAYSIZE(args), L"--unlock %s --open-after", root);
+                            LaunchSentryGui(args, true);
+                        }
+                        else
+                        {
+                            OpenDriveInPlaceOrFallback(item, root);
+                        }
                     }
                 }
                 else
@@ -134,8 +175,47 @@ public:
     }
 
 private:
+    bool BrowseInCurrentExplorerWindow(IShellItem* item) const
+    {
+        if (!m_Site || !item)
+            return false;
+
+        IServiceProvider* pSp = nullptr;
+        if (FAILED(m_Site->QueryInterface(IID_PPV_ARGS(&pSp))) || !pSp)
+            return false;
+
+        IShellBrowser* pBrowser = nullptr;
+        HRESULT hr = pSp->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&pBrowser));
+        pSp->Release();
+        if (FAILED(hr) || !pBrowser)
+            return false;
+
+        PIDLIST_ABSOLUTE pidl = nullptr;
+        hr = SHGetIDListFromObject(item, &pidl);
+        if (SUCCEEDED(hr) && pidl)
+        {
+            UINT flags = (m_KeyState & MK_CONTROL)
+                ? (SBSP_NEWBROWSER | SBSP_ABSOLUTE)
+                : (SBSP_SAMEBROWSER | SBSP_ABSOLUTE);
+            hr = pBrowser->BrowseObject(pidl, flags);
+            CoTaskMemFree(pidl);
+        }
+        pBrowser->Release();
+        return SUCCEEDED(hr);
+    }
+
+    void OpenDriveInPlaceOrFallback(IShellItem* item, LPCWSTR root) const
+    {
+        if (!BrowseInCurrentExplorerWindow(item))
+        {
+            OpenDriveNormally(root);
+        }
+    }
+
     volatile LONG    m_RefCount;
     IShellItemArray* m_Selection;
+    IUnknown*        m_Site;
+    DWORD            m_KeyState;
 };
 
 HRESULT CreateExecuteCommandHandler(REFIID riid, void** ppv)

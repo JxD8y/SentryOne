@@ -8,6 +8,7 @@
 
 #define IDI_SENTRY_LOCKED   101
 #define IDI_SENTRY_UNLOCKED 102
+#define IDI_SENTRY_APP      103
 
 // {A7E3C1D0-4F2B-4A8E-9C1D-100000000001}
 extern const CLSID CLSID_SentryLockedOverlay;
@@ -26,6 +27,8 @@ inline void DllRelease() { InterlockedDecrement(&g_DllRefCount); }
 
 // Cached drive state lookup safe for Explorer's unelevated context
 bool GetCachedDriveState(LPCWSTR path, SENTRYONE_VOLUME_STATE& outState, bool forceRefresh = false);
+bool ResolveDriveStateForAction(LPCWSTR path, WCHAR outRoot[4], SENTRYONE_VOLUME_STATE& outState);
+bool ResolveDriveStateFast(LPCWSTR path, WCHAR outRoot[4], SENTRYONE_VOLUME_STATE& outState);
 bool IsDriveRootPath(LPCWSTR path, WCHAR outRoot[4]);
 
 // Out-of-process launch helper (never hosts ImGui/D3D inside explorer.exe)
