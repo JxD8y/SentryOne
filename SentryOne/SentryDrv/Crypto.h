@@ -28,11 +28,25 @@ BOOLEAN ConstantTimeEqual(
 NTSTATUS CreateCryptoKeyContext(
     _In_ PDEVICE_OBJECT DeviceObject,
     _In_reads_bytes_(SENTRYONE_XTS_KEY_SIZE) const UCHAR* XtsKey,
+    _In_ BOOLEAN SparseMode,
     _Outptr_ PSENTRYONE_CRYPTO_KEY* OutCtx
 );
 
 VOID ReferenceCryptoKey(_In_ PSENTRYONE_CRYPTO_KEY Ctx);
 VOID ReleaseCryptoKey(_In_opt_ PSENTRYONE_CRYPTO_KEY Ctx);
+
+BOOLEAN IsAllZeroSector(
+    _In_reads_bytes_(SENTRYONE_SECTOR_SIZE) const UCHAR* Sector
+);
+
+NTSTATUS XtsTransformBufferEx(
+    _In_ PSENTRYONE_CRYPTO_KEY KeyCtx,
+    _Inout_updates_bytes_(Length) PUCHAR Buffer,
+    _In_ ULONG Length,
+    _In_ ULONGLONG ByteOffset,
+    _In_ BOOLEAN Encrypt,
+    _In_ BOOLEAN SkipZeroSectors
+);
 
 NTSTATUS XtsTransformBuffer(
     _In_ PSENTRYONE_CRYPTO_KEY KeyCtx,

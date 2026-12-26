@@ -22,7 +22,8 @@ namespace SentryProgress
         HWND hwndParent,
         const SENTRYONE_VOLUME_INFO& vol,
         const char* passphraseUtf8,
-        size_t passphraseLen
+        size_t passphraseLen,
+        bool encryptAllNonZero = true
     );
 
     VolumeMigrationResult UnprotectVolumeWithProgress(

@@ -26,11 +26,12 @@ extern volatile LONG64 g_NextSessionId;
 #define SENTRYONE_HEADER_SIZE           4096
 #define SENTRYONE_RESERVED_TAIL         (SENTRYONE_HEADER_SIZE * 2)
 #define SENTRYONE_MIN_VOLUME_SIZE       (64ULL * 1024ULL)
-#define SENTRYONE_TRANSFORM_CHUNK_SIZE  (128UL * 1024UL)
+#define SENTRYONE_TRANSFORM_CHUNK_SIZE  (512UL * 1024UL)
 #define SENTRYONE_SECTOR_SIZE           512
 #define SENTRYONE_HEADER_MAGIC          0x31305952544E4553ULL // "SENTRY01" (little-endian)
 #define SENTRYONE_HEADER_VER            3
 #define SENTRYONE_HDR_FLAG_ENCRYPTED    0x00000001UL
+#define SENTRYONE_HDR_FLAG_SPARSE       0x00000002UL
 #define SENTRYONE_SALT_SIZE             32
 #define SENTRYONE_KEY_VERIFIER_SIZE     32
 #define SENTRYONE_PBKDF2_ITERATIONS     100000
@@ -64,6 +65,7 @@ typedef struct _SENTRYONE_CRYPTO_KEY {
     PIO_WORKITEM             DestroyWorkItem;
     PVOLUME_FILTER_EXTENSION VolExt;
     BOOLEAN                  HoldsRemoveLock;
+    BOOLEAN                  SparseMode;
 } SENTRYONE_CRYPTO_KEY, * PSENTRYONE_CRYPTO_KEY;
 
 // Per-handle session nonce context attached to FileObject->FsContext on the Control DO
@@ -106,6 +108,7 @@ struct _VOLUME_FILTER_EXTENSION {
     BOOLEAN                TransitionInProgress; // Serializes passive-level state/header transitions
 
     BOOLEAN                HasKey;
+    BOOLEAN                SparseMode;
     PSENTRYONE_CRYPTO_KEY  CryptoKey;
     ULONG                  KdfIterations;
     UCHAR                  KeySalt[SENTRYONE_SALT_SIZE];
@@ -113,6 +116,18 @@ struct _VOLUME_FILTER_EXTENSION {
     ULONGLONG              PhysicalLength;
     ULONGLONG              UsableLength;
     BOOLEAN                HeaderProbed;
+
+    // Active chunked Protect/Unprotect session (protected by StateLock)
+    BOOLEAN                TransformActive;
+    BOOLEAN                TransformIsProtect;
+    BOOLEAN                TransformSparseMode;
+    PFILE_OBJECT           TransformOwner;
+    PSENTRYONE_CRYPTO_KEY  TransformKey;
+    ULONGLONG              TransformPhysicalLength;
+    ULONGLONG              TransformUsableLength;
+    ULONG                  TransformKdfIterations;
+    UCHAR                  TransformSalt[SENTRYONE_SALT_SIZE];
+    UCHAR                  TransformVerifier[SENTRYONE_KEY_VERIFIER_SIZE];
 };
 
 // Context passed to our IRP_MJ_READ completion routine

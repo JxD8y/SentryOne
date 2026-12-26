@@ -168,6 +168,7 @@ BOOLEAN ConstantTimeEqual(
 NTSTATUS CreateCryptoKeyContext(
     _In_ PDEVICE_OBJECT DeviceObject,
     _In_reads_bytes_(SENTRYONE_XTS_KEY_SIZE) const UCHAR* XtsKey,
+    _In_ BOOLEAN SparseMode,
     _Outptr_ PSENTRYONE_CRYPTO_KEY* OutCtx
 )
 {
@@ -234,6 +235,7 @@ NTSTATUS CreateCryptoKeyContext(
 
     ctx->VolExt = (PVOLUME_FILTER_EXTENSION)DeviceObject->DeviceExtension;
     ctx->HoldsRemoveLock = FALSE;
+    ctx->SparseMode = SparseMode;
     ctx->RefCount = 1;
     *OutCtx = ctx;
     return STATUS_SUCCESS;
@@ -263,12 +265,26 @@ VOID ReleaseCryptoKey(_In_opt_ PSENTRYONE_CRYPTO_KEY Ctx)
     }
 }
 
-NTSTATUS XtsTransformBuffer(
+BOOLEAN IsAllZeroSector(
+    _In_reads_bytes_(SENTRYONE_SECTOR_SIZE) const UCHAR* Sector
+)
+{
+    const ULONGLONG UNALIGNED* q = (const ULONGLONG UNALIGNED*)Sector;
+    for (ULONG i = 0; i < (SENTRYONE_SECTOR_SIZE / sizeof(ULONGLONG)); i++) {
+        if (q[i] != 0) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+NTSTATUS XtsTransformBufferEx(
     _In_ PSENTRYONE_CRYPTO_KEY KeyCtx,
     _Inout_updates_bytes_(Length) PUCHAR Buffer,
     _In_ ULONG Length,
     _In_ ULONGLONG ByteOffset,
-    _In_ BOOLEAN Encrypt
+    _In_ BOOLEAN Encrypt,
+    _In_ BOOLEAN SkipZeroSectors
 )
 {
     if (KeyCtx == NULL || KeyCtx->KeyHandle == NULL || Buffer == NULL) {
@@ -284,9 +300,13 @@ NTSTATUS XtsTransformBuffer(
     }
 
     for (ULONG offset = 0; offset < Length; offset += SENTRYONE_SECTOR_SIZE) {
+        PUCHAR sectorPtr = Buffer + offset;
+        if (SkipZeroSectors && IsAllZeroSector(sectorPtr)) {
+            continue;
+        }
+
         ULONGLONG tweak = (ByteOffset + offset) / SENTRYONE_SECTOR_SIZE;
         ULONG cbResult = 0;
-        PUCHAR sectorPtr = Buffer + offset;
 
         NTSTATUS status;
         if (Encrypt) {
@@ -327,4 +347,15 @@ NTSTATUS XtsTransformBuffer(
     }
 
     return STATUS_SUCCESS;
+}
+
+NTSTATUS XtsTransformBuffer(
+    _In_ PSENTRYONE_CRYPTO_KEY KeyCtx,
+    _Inout_updates_bytes_(Length) PUCHAR Buffer,
+    _In_ ULONG Length,
+    _In_ ULONGLONG ByteOffset,
+    _In_ BOOLEAN Encrypt
+)
+{
+    return XtsTransformBufferEx(KeyCtx, Buffer, Length, ByteOffset, Encrypt, FALSE);
 }

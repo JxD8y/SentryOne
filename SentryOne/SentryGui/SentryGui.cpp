@@ -70,6 +70,7 @@ struct AppState
     bool    ShowDebugPane = false;
     bool    ShowPassword = false;
     bool    UnprotectConfirmed = false;
+    bool    EncryptAllNonZero = true;
     bool    DriverConnected = false;
     DWORD   LastDriverError = ERROR_SUCCESS;
 
@@ -391,7 +392,7 @@ static bool PromptRestartNowOrLater(HWND hwndParent, bool isReinstall)
         ? L"SentryDrv has been reinstalled.\n\nA Windows restart is required to load the new driver.\n\nRestart now? (Yes = Restart Now, No = Restart Later)"
         : L"SentryDrv has been installed.\n\nA Windows restart is required to load the driver.\n\nRestart now? (Yes = Restart Now, No = Restart Later)";
 
-    if (MessageBoxW(hwndParent, text, L"SentryOne — Restart Required", MB_YESNO | MB_ICONQUESTION) != IDYES)
+    if (MessageBoxW(hwndParent, text, L"SentryOne - Restart Required", MB_YESNO | MB_ICONQUESTION) != IDYES)
         return false;
 
     HANDLE hToken = nullptr;
@@ -438,7 +439,7 @@ static bool InstallDriverViaInf(HWND hwndParent, bool forceReinstall = false)
     std::wstring sysPath;
     if (!FindSentryDrvSysPath(infDir, sysPath))
     {
-        g_App.StatusMessage = "SentryDrv.sys not found beside SentryGui.exe or SentryDrv.inf — aborting to protect boot configuration.";
+        g_App.StatusMessage = "SentryDrv.sys not found beside SentryGui.exe or SentryDrv.inf - aborting to protect boot configuration.";
         g_App.StatusIsError = true;
         g_App.StatusIsSuccess = false;
         AddLog("[ERR] " + g_App.StatusMessage);
@@ -728,7 +729,7 @@ static bool ExecuteLockVolume(const SENTRYONE_VOLUME_INFO& vol)
     return true;
 }
 
-static void StartProtectMigration(const SENTRYONE_VOLUME_INFO& vol, std::string passphrase)
+static void StartProtectMigration(const SENTRYONE_VOLUME_INFO& vol, std::string passphrase, bool encryptAllNonZero)
 {
     if (g_App.MigrationRunning.load())
         return;
@@ -738,14 +739,16 @@ static void StartProtectMigration(const SENTRYONE_VOLUME_INFO& vol, std::string 
 
     g_App.MigrationRunning.store(true);
     g_App.MigrationDone.store(false);
-    g_App.StatusMessage = "Protecting volume — see Explorer progress dialog...";
+    g_App.StatusMessage = "Protecting volume - see Explorer progress dialog...";
     g_App.StatusIsError = false;
     g_App.StatusIsSuccess = false;
-    AddLog("[AUTH] Starting AES-256-XTS protection with Explorer progress dialog...");
+    AddLog(encryptAllNonZero
+        ? "[AUTH] Starting AES-256-XTS protection (all non-zero sectors)..."
+        : "[AUTH] Starting AES-256-XTS protection (used space only)...");
 
     HWND hwnd = g_MainHwnd;
-    g_App.MigrationThread = std::thread([hwnd, vol, pw = std::move(passphrase)]() mutable {
-        auto res = SentryProgress::ProtectVolumeWithProgress(hwnd, vol, pw.data(), pw.size());
+    g_App.MigrationThread = std::thread([hwnd, vol, encryptAllNonZero, pw = std::move(passphrase)]() mutable {
+        auto res = SentryProgress::ProtectVolumeWithProgress(hwnd, vol, pw.data(), pw.size(), encryptAllNonZero);
         if (!pw.empty())
             SecureZeroMemory(pw.data(), pw.size());
 
@@ -768,7 +771,7 @@ static void StartUnprotectMigration(const SENTRYONE_VOLUME_INFO& vol)
 
     g_App.MigrationRunning.store(true);
     g_App.MigrationDone.store(false);
-    g_App.StatusMessage = "Removing protection — see Explorer progress dialog...";
+    g_App.StatusMessage = "Removing protection - see Explorer progress dialog...";
     g_App.StatusIsError = false;
     g_App.StatusIsSuccess = false;
     AddLog("[AUTH] Starting unprotect migration with Explorer progress dialog...");
@@ -1171,6 +1174,12 @@ static void RenderActionCard(float cardWidth, float cardHeight)
                 ImGui::InputTextWithHint("##ProtectConfirm", "Confirm passphrase...",
                     g_App.ConfirmPassword, IM_ARRAYSIZE(g_App.ConfirmPassword), flags);
 
+                ImGui::Dummy(ImVec2(0.0f, 8.0f));
+                if (ImGui::RadioButton("Encrypt all non-zero data (safe after quick format)", g_App.EncryptAllNonZero))
+                    g_App.EncryptAllNonZero = true;
+                if (ImGui::RadioButton("Encrypt used space only (faster for empty drives)", !g_App.EncryptAllNonZero))
+                    g_App.EncryptAllNonZero = false;
+
                 ImGui::Dummy(ImVec2(0.0f, 10.0f));
                 PushAccentButtonColors();
                 if (ImGui::Button(busy ? "Encrypting..." : "Encrypt & Protect Drive", ImVec2(contentWidth, 36.0f)))
@@ -1190,7 +1199,7 @@ static void RenderActionCard(float cardWidth, float cardHeight)
                     {
                         std::string pw(g_App.Password, len);
                         ScrubPasswords();
-                        StartProtectMigration(g_App.TargetVolume, std::move(pw));
+                        StartProtectMigration(g_App.TargetVolume, std::move(pw), g_App.EncryptAllNonZero);
                     }
                 }
                 ImGui::PopStyleColor(3);
@@ -1276,8 +1285,12 @@ static void RenderSentryWindow()
         float debugHeight = g_App.ShowDebugPane ? 150.0f : 0.0f;
         float availHeight = winH - debugHeight;
 
-        float cardWidth = (g_App.Mode == AppMode::Manager) ? 590.0f : 460.0f;
-        float cardHeight = (g_App.Mode == AppMode::Manager) ? 385.0f : 315.0f;
+        float cardWidth = (g_App.Mode == AppMode::Manager)
+            ? 590.0f
+            : (g_App.Mode == AppMode::Protect ? 500.0f : 460.0f);
+        float cardHeight = (g_App.Mode == AppMode::Manager)
+            ? 385.0f
+            : (g_App.Mode == AppMode::Protect ? 375.0f : 315.0f);
         ImVec2 cardPos((winW - cardWidth) * 0.5f, (availHeight - cardHeight) * 0.5f - 10.0f);
         if (cardPos.y < 16.0f) cardPos.y = 16.0f;
         ImGui::SetCursorPos(cardPos);
@@ -1452,7 +1465,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
             std::wstring prompt = L"SentryDrv is not installed on this system.\n\nInstall it now using:\n" +
                                   infPath +
                                   L"\n\n(A Windows reboot will be required afterward.)";
-            if (MessageBoxW(nullptr, prompt.c_str(), L"SentryOne — Driver Not Installed", MB_YESNO | MB_ICONQUESTION) == IDYES)
+            if (MessageBoxW(nullptr, prompt.c_str(), L"SentryOne - Driver Not Installed", MB_YESNO | MB_ICONQUESTION) == IDYES)
             {
                 InstallDriverViaInf(nullptr, false);
                 if (g_App.ShouldQuit)

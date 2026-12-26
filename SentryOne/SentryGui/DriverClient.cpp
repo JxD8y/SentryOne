@@ -401,7 +401,181 @@ namespace SentryClient
         return SendSimpleOp(IOCTL_SENTRYONE_UNPROTECT_VOLUME, volumeId, outError);
     }
 
-    bool LockAndDismountVolume(const SENTRYONE_VOLUME_INFO& vol, HANDLE* outLockedHandle, DWORD* outError)
+    bool BeginTransformSession(
+        HANDLE hDev,
+        ULONG volumeId,
+        bool isProtect,
+        const char* passphraseUtf8,
+        size_t passphraseLen,
+        SENTRYONE_TRANSFORM_BEGIN_RESPONSE& outInfo,
+        DWORD* outError)
+    {
+        ZeroMemory(&outInfo, sizeof(outInfo));
+        if (outError) *outError = ERROR_SUCCESS;
+
+        if (hDev == INVALID_HANDLE_VALUE || hDev == nullptr)
+        {
+            if (outError) *outError = ERROR_INVALID_HANDLE;
+            return false;
+        }
+
+        if (isProtect && (!passphraseUtf8 || passphraseLen == 0 || passphraseLen > SENTRYONE_MAX_PASSPHRASE_LEN))
+        {
+            if (outError) *outError = ERROR_INVALID_PARAMETER;
+            return false;
+        }
+
+        SENTRYONE_NONCE_RESPONSE nonceResp = {};
+        SENTRYONE_TRANSFORM_BEGIN_REQUEST req = {};
+        DWORD bytesReturned = 0;
+        BOOL ok = FALSE;
+        DWORD err = ERROR_SUCCESS;
+
+        bool lockedNonce = VirtualLock(&nonceResp, sizeof(nonceResp)) != FALSE;
+        bool lockedReq = VirtualLock(&req, sizeof(req)) != FALSE;
+
+        req.VolumeId = volumeId;
+        req.IsProtect = isProtect ? TRUE : FALSE;
+
+        if (isProtect)
+        {
+            ok = DeviceIoControl(
+                hDev,
+                IOCTL_SENTRYONE_GET_SESSION_NONCE,
+                nullptr, 0,
+                &nonceResp, sizeof(nonceResp),
+                &bytesReturned,
+                nullptr
+            );
+            if (!ok)
+            {
+                err = GetLastError();
+                goto Cleanup;
+            }
+            if (bytesReturned < sizeof(nonceResp) || nonceResp.SessionId == 0)
+            {
+                ok = FALSE;
+                err = ERROR_INVALID_DATA;
+                goto Cleanup;
+            }
+
+            req.SessionId = nonceResp.SessionId;
+            req.PassphraseLength = (ULONG)passphraseLen;
+            for (size_t i = 0; i < passphraseLen; i++)
+            {
+                req.MaskedPassphrase[i] = (UCHAR)passphraseUtf8[i] ^ nonceResp.Nonce[i];
+            }
+            SecureZeroMemory(&nonceResp, sizeof(nonceResp));
+        }
+
+        bytesReturned = 0;
+        ok = DeviceIoControl(
+            hDev,
+            IOCTL_SENTRYONE_BEGIN_TRANSFORM,
+            &req, sizeof(req),
+            &outInfo, sizeof(outInfo),
+            &bytesReturned,
+            nullptr
+        );
+        if (!ok)
+        {
+            err = GetLastError();
+        }
+        else if (bytesReturned < sizeof(outInfo))
+        {
+            ZeroMemory(&outInfo, sizeof(outInfo));
+            ok = FALSE;
+            err = ERROR_INVALID_DATA;
+        }
+
+    Cleanup:
+        SecureZeroMemory(&nonceResp, sizeof(nonceResp));
+        SecureZeroMemory(&req, sizeof(req));
+        if (lockedNonce) VirtualUnlock(&nonceResp, sizeof(nonceResp));
+        if (lockedReq) VirtualUnlock(&req, sizeof(req));
+
+        if (outError) *outError = err;
+        return ok != FALSE;
+    }
+
+    bool TransformSessionRange(
+        HANDLE hDev,
+        ULONG volumeId,
+        ULONGLONG offset,
+        ULONGLONG length,
+        bool encrypt,
+        SENTRYONE_TRANSFORM_RANGE_RESPONSE& outResult,
+        DWORD* outError)
+    {
+        ZeroMemory(&outResult, sizeof(outResult));
+        if (outError) *outError = ERROR_SUCCESS;
+
+        if (hDev == INVALID_HANDLE_VALUE || hDev == nullptr)
+        {
+            if (outError) *outError = ERROR_INVALID_HANDLE;
+            return false;
+        }
+
+        SENTRYONE_TRANSFORM_RANGE_REQUEST req = {};
+        req.VolumeId = volumeId;
+        req.Encrypt = encrypt ? TRUE : FALSE;
+        req.Offset = offset;
+        req.Length = length;
+
+        DWORD bytesReturned = 0;
+        BOOL ok = DeviceIoControl(
+            hDev,
+            IOCTL_SENTRYONE_TRANSFORM_RANGE,
+            &req, sizeof(req),
+            &outResult, sizeof(outResult),
+            &bytesReturned,
+            nullptr
+        );
+        DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+        if (ok && bytesReturned < sizeof(outResult))
+        {
+            ZeroMemory(&outResult, sizeof(outResult));
+            ok = FALSE;
+            err = ERROR_INVALID_DATA;
+        }
+
+        if (outError) *outError = err;
+        return ok != FALSE;
+    }
+
+    bool EndTransformSession(
+        HANDLE hDev,
+        ULONG volumeId,
+        bool commit,
+        DWORD* outError)
+    {
+        if (outError) *outError = ERROR_SUCCESS;
+
+        if (hDev == INVALID_HANDLE_VALUE || hDev == nullptr)
+        {
+            if (outError) *outError = ERROR_INVALID_HANDLE;
+            return false;
+        }
+
+        SENTRYONE_TRANSFORM_END_REQUEST req = {};
+        req.VolumeId = volumeId;
+        req.Commit = commit ? TRUE : FALSE;
+
+        DWORD bytesReturned = 0;
+        BOOL ok = DeviceIoControl(
+            hDev,
+            IOCTL_SENTRYONE_END_TRANSFORM,
+            &req, sizeof(req),
+            nullptr, 0,
+            &bytesReturned,
+            nullptr
+        );
+        DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+        if (outError) *outError = err;
+        return ok != FALSE;
+    }
+
+    bool LockVolumeHandle(const SENTRYONE_VOLUME_INFO& vol, HANDLE* outLockedHandle, DWORD* outError)
     {
         if (outLockedHandle) *outLockedHandle = INVALID_HANDLE_VALUE;
         if (outError) *outError = ERROR_SUCCESS;
@@ -431,12 +605,45 @@ namespace SentryClient
             return false;
         }
 
-        if (!DeviceIoControl(hVol, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &bytesReturned, nullptr))
+        if (outLockedHandle)
         {
-            DWORD dismountErr = GetLastError();
+            *outLockedHandle = hVol;
+        }
+        else
+        {
             DeviceIoControl(hVol, FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, &bytesReturned, nullptr);
             CloseHandle(hVol);
-            if (outError) *outError = dismountErr;
+        }
+        return true;
+    }
+
+    bool DismountVolumeHandle(HANDLE hLockedHandle, DWORD* outError)
+    {
+        if (outError) *outError = ERROR_SUCCESS;
+        if (hLockedHandle == INVALID_HANDLE_VALUE || hLockedHandle == nullptr)
+        {
+            if (outError) *outError = ERROR_INVALID_HANDLE;
+            return false;
+        }
+
+        DWORD bytesReturned = 0;
+        BOOL ok = DeviceIoControl(hLockedHandle, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &bytesReturned, nullptr);
+        DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+        if (outError) *outError = err;
+        return ok != FALSE;
+    }
+
+    bool LockAndDismountVolume(const SENTRYONE_VOLUME_INFO& vol, HANDLE* outLockedHandle, DWORD* outError)
+    {
+        HANDLE hVol = INVALID_HANDLE_VALUE;
+        if (!LockVolumeHandle(vol, &hVol, outError))
+            return false;
+
+        if (!DismountVolumeHandle(hVol, outError))
+        {
+            DWORD br = 0;
+            DeviceIoControl(hVol, FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, &br, nullptr);
+            CloseHandle(hVol);
             return false;
         }
 
@@ -446,7 +653,8 @@ namespace SentryClient
         }
         else
         {
-            DeviceIoControl(hVol, FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, &bytesReturned, nullptr);
+            DWORD br = 0;
+            DeviceIoControl(hVol, FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, &br, nullptr);
             CloseHandle(hVol);
         }
         return true;

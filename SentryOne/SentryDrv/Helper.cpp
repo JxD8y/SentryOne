@@ -198,6 +198,7 @@ NTSTATUS SyncQueryLowerVolumeLength(
         if (valid) {
             VolExt->UsableLength = hdr->UsableLength;
             VolExt->KdfIterations = hdr->KdfIterations;
+            VolExt->SparseMode = (hdr->HeaderFlags & SENTRYONE_HDR_FLAG_SPARSE) != 0;
             RtlCopyMemory(VolExt->KeySalt, hdr->Salt, SENTRYONE_SALT_SIZE);
             RtlCopyMemory(VolExt->KeyVerifier, hdr->KeyVerifier, SENTRYONE_KEY_VERIFIER_SIZE);
             VolExt->HasKey = FALSE;

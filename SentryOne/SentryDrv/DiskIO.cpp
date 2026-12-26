@@ -65,7 +65,14 @@ NTSTATUS ReadCompletionRoutine(
                 }
                 else {
                     ULONG bytesRead = (ULONG)Irp->IoStatus.Information;
-                    NTSTATUS decStatus = XtsTransformBuffer(ctx->CryptoKey, dataBuf, bytesRead, logicalOffset, FALSE);
+                    NTSTATUS decStatus = XtsTransformBufferEx(
+                        ctx->CryptoKey,
+                        dataBuf,
+                        bytesRead,
+                        logicalOffset,
+                        FALSE,
+                        ctx->CryptoKey->SparseMode
+                    );
                     if (!NT_SUCCESS(decStatus)) {
                         Irp->IoStatus.Status = decStatus;
                         Irp->IoStatus.Information = 0;
@@ -394,21 +401,51 @@ NTSTATUS WriteOnDiskHeader(
     return status;
 }
 
-NTSTATUS TransformVolumeInPlace(
-    _In_ PVOLUME_FILTER_EXTENSION VolExt,
-    _In_ PSENTRYONE_CRYPTO_KEY KeyCtx,
-    _In_ ULONGLONG UsableLength,
-    _In_ BOOLEAN Encrypt,
-    _Out_ PULONGLONG OutBytesTransformed
+static BOOLEAN IsAllZeroBuffer(
+    _In_reads_bytes_(Length) const UCHAR* Buffer,
+    _In_ ULONG Length
 )
 {
-    *OutBytesTransformed = 0;
+    const ULONGLONG UNALIGNED* q = (const ULONGLONG UNALIGNED*)Buffer;
+    ULONG qwords = Length / sizeof(ULONGLONG);
+    for (ULONG i = 0; i < qwords; i++) {
+        if (q[i] != 0) {
+            return FALSE;
+        }
+    }
+    for (ULONG i = qwords * sizeof(ULONGLONG); i < Length; i++) {
+        if (Buffer[i] != 0) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
 
-    if (KeyCtx == NULL || (UsableLength % SENTRYONE_SECTOR_SIZE) != 0) {
+static NTSTATUS TransformRangeInPlaceInternal(
+    _In_ PVOLUME_FILTER_EXTENSION VolExt,
+    _In_ PSENTRYONE_CRYPTO_KEY KeyCtx,
+    _In_ ULONGLONG StartOffset,
+    _In_ ULONGLONG RangeLength,
+    _In_ BOOLEAN Encrypt,
+    _In_ BOOLEAN SkipZeroSectors,
+    _In_ BOOLEAN AllowRollback,
+    _Out_ PULONGLONG OutBytesRead,
+    _Out_ PULONGLONG OutBytesWritten
+)
+{
+    *OutBytesRead = 0;
+    *OutBytesWritten = 0;
+
+    if (KeyCtx == NULL ||
+        (StartOffset % SENTRYONE_SECTOR_SIZE) != 0 ||
+        (RangeLength % SENTRYONE_SECTOR_SIZE) != 0) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (UsableLength == 0) {
+    if (RangeLength == 0) {
         return STATUS_SUCCESS;
+    }
+    if (StartOffset > (ULONGLONG)MAXLONGLONG || RangeLength > (ULONGLONG)MAXLONGLONG - StartOffset) {
+        return STATUS_INVALID_PARAMETER;
     }
 
     ULONG bufSize = SENTRYONE_TRANSFORM_CHUNK_SIZE;
@@ -422,9 +459,12 @@ NTSTATUS TransformVolumeInPlace(
     }
 
     NTSTATUS status = STATUS_SUCCESS;
-    ULONGLONG offset = 0;
-    while (offset < UsableLength) {
-        ULONGLONG remaining = UsableLength - offset;
+    ULONGLONG endOffset = StartOffset + RangeLength;
+    ULONGLONG offset = StartOffset;
+    ULONGLONG committedEnd = StartOffset;
+
+    while (offset < endOffset) {
+        ULONGLONG remaining = endOffset - offset;
         ULONG chunkLen = (remaining < (ULONGLONG)bufSize) ? (ULONG)remaining : bufSize;
 
         status = SyncLowerVolumeIo(
@@ -438,29 +478,167 @@ NTSTATUS TransformVolumeInPlace(
             break;
         }
 
-        status = XtsTransformBuffer(KeyCtx, buf, chunkLen, offset, Encrypt);
-        if (!NT_SUCCESS(status)) {
-            break;
+        if (!SkipZeroSectors) {
+            status = XtsTransformBufferEx(KeyCtx, buf, chunkLen, offset, Encrypt, FALSE);
+            if (!NT_SUCCESS(status)) {
+                break;
+            }
+            status = SyncLowerVolumeIo(
+                VolExt->LowerDeviceObject,
+                IRP_MJ_WRITE,
+                buf,
+                chunkLen,
+                offset
+            );
+            if (!NT_SUCCESS(status)) {
+                break;
+            }
+            *OutBytesWritten += chunkLen;
+            committedEnd = offset + chunkLen;
         }
+        else if (IsAllZeroBuffer(buf, chunkLen)) {
+            // Fast-path: entire chunk is empty (zeros) — zero writes, zero VM disk allocation.
+        }
+        else {
+            // Transform only non-zero 512-byte sectors and flush only contiguous
+            // modified runs so untouched zero sectors are never written to disk
+            // (preserving thin-provisioned VM disk space and avoiding unnecessary I/O).
+            BOOLEAN inRun = FALSE;
+            ULONG runStart = 0;
 
-        status = SyncLowerVolumeIo(
-            VolExt->LowerDeviceObject,
-            IRP_MJ_WRITE,
-            buf,
-            chunkLen,
-            offset
-        );
-        if (!NT_SUCCESS(status)) {
-            break;
+            for (ULONG s = 0; s < chunkLen; s += SENTRYONE_SECTOR_SIZE) {
+                BOOLEAN isZero = IsAllZeroSector(buf + s);
+                if (!isZero) {
+                    status = XtsTransformBufferEx(
+                        KeyCtx,
+                        buf + s,
+                        SENTRYONE_SECTOR_SIZE,
+                        offset + s,
+                        Encrypt,
+                        FALSE
+                    );
+                    if (!NT_SUCCESS(status)) {
+                        break;
+                    }
+                    if (!inRun) {
+                        inRun = TRUE;
+                        runStart = s;
+                    }
+                }
+                else if (inRun) {
+                    ULONG runLen = s - runStart;
+                    status = SyncLowerVolumeIo(
+                        VolExt->LowerDeviceObject,
+                        IRP_MJ_WRITE,
+                        buf + runStart,
+                        runLen,
+                        offset + runStart
+                    );
+                    if (!NT_SUCCESS(status)) {
+                        inRun = FALSE;
+                        break;
+                    }
+                    *OutBytesWritten += runLen;
+                    committedEnd = offset + s;
+                    inRun = FALSE;
+                }
+            }
+
+            if (NT_SUCCESS(status) && inRun) {
+                ULONG runLen = chunkLen - runStart;
+                status = SyncLowerVolumeIo(
+                    VolExt->LowerDeviceObject,
+                    IRP_MJ_WRITE,
+                    buf + runStart,
+                    runLen,
+                    offset + runStart
+                );
+                if (NT_SUCCESS(status)) {
+                    *OutBytesWritten += runLen;
+                    committedEnd = offset + chunkLen;
+                }
+            }
+
+            if (!NT_SUCCESS(status)) {
+                break;
+            }
         }
 
         offset += chunkLen;
-        *OutBytesTransformed = offset;
+        *OutBytesRead += chunkLen;
+        committedEnd = offset;
     }
 
     RtlSecureZeroMemory(buf, bufSize);
     ExFreePoolWithTag(buf, SENTRYONE_POOL_TAG);
+
+    // Keep each range call atomic: if we failed mid-range, roll back only the
+    // exact prefix that was successfully written to disk.
+    if (!NT_SUCCESS(status) && AllowRollback && committedEnd > StartOffset) {
+        ULONGLONG rbRead = 0;
+        ULONGLONG rbWritten = 0;
+        TransformRangeInPlaceInternal(
+            VolExt,
+            KeyCtx,
+            StartOffset,
+            committedEnd - StartOffset,
+            !Encrypt,
+            SkipZeroSectors,
+            FALSE,
+            &rbRead,
+            &rbWritten
+        );
+    }
+
     return status;
+}
+
+NTSTATUS TransformRangeInPlace(
+    _In_ PVOLUME_FILTER_EXTENSION VolExt,
+    _In_ PSENTRYONE_CRYPTO_KEY KeyCtx,
+    _In_ ULONGLONG StartOffset,
+    _In_ ULONGLONG RangeLength,
+    _In_ BOOLEAN Encrypt,
+    _In_ BOOLEAN SkipZeroSectors,
+    _Out_ PULONGLONG OutBytesRead,
+    _Out_ PULONGLONG OutBytesWritten
+)
+{
+    return TransformRangeInPlaceInternal(
+        VolExt,
+        KeyCtx,
+        StartOffset,
+        RangeLength,
+        Encrypt,
+        SkipZeroSectors,
+        TRUE,
+        OutBytesRead,
+        OutBytesWritten
+    );
+}
+
+NTSTATUS TransformVolumeInPlace(
+    _In_ PVOLUME_FILTER_EXTENSION VolExt,
+    _In_ PSENTRYONE_CRYPTO_KEY KeyCtx,
+    _In_ ULONGLONG UsableLength,
+    _In_ BOOLEAN Encrypt,
+    _In_ BOOLEAN SkipZeroSectors,
+    _Out_ PULONGLONG OutBytesTransformed
+)
+{
+    ULONGLONG bytesWritten = 0;
+    // AllowRollback = FALSE because legacy single-shot callers roll back [0, *OutBytesTransformed).
+    return TransformRangeInPlaceInternal(
+        VolExt,
+        KeyCtx,
+        0,
+        UsableLength,
+        Encrypt,
+        SkipZeroSectors,
+        FALSE,
+        OutBytesTransformed,
+        &bytesWritten
+    );
 }
 
 PSENTRYONE_CRYPTO_KEY AcquireVolumeCryptoKey(

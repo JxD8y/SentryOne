@@ -30,11 +30,23 @@ NTSTATUS WriteOnDiskHeader(
     _In_reads_bytes_opt_(SENTRYONE_KEY_VERIFIER_SIZE) const UCHAR* KeyVerifier
 );
 
+NTSTATUS TransformRangeInPlace(
+    _In_ PVOLUME_FILTER_EXTENSION VolExt,
+    _In_ PSENTRYONE_CRYPTO_KEY KeyCtx,
+    _In_ ULONGLONG StartOffset,
+    _In_ ULONGLONG RangeLength,
+    _In_ BOOLEAN Encrypt,
+    _In_ BOOLEAN SkipZeroSectors,
+    _Out_ PULONGLONG OutBytesRead,
+    _Out_ PULONGLONG OutBytesWritten
+);
+
 NTSTATUS TransformVolumeInPlace(
     _In_ PVOLUME_FILTER_EXTENSION VolExt,
     _In_ PSENTRYONE_CRYPTO_KEY KeyCtx,
     _In_ ULONGLONG UsableLength,
     _In_ BOOLEAN Encrypt,
+    _In_ BOOLEAN SkipZeroSectors,
     _Out_ PULONGLONG OutBytesTransformed
 );
 

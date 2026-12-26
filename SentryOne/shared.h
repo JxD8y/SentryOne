@@ -59,6 +59,21 @@
 #define IOCTL_SENTRYONE_UNPROTECT_VOLUME \
     CTL_CODE(FILE_DEVICE_SENTRYONE, 0x806, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
+// Begin a chunked, progress-reported in-place Protect or Unprotect session
+#define IOCTL_SENTRYONE_BEGIN_TRANSFORM \
+    CTL_CODE(FILE_DEVICE_SENTRYONE, 0x807, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+
+// Transform one sector-aligned byte range within an active session (skips zero sectors)
+#define IOCTL_SENTRYONE_TRANSFORM_RANGE \
+    CTL_CODE(FILE_DEVICE_SENTRYONE, 0x808, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+
+// Commit (write/clear tail headers & switch state) or abort an active session
+#define IOCTL_SENTRYONE_END_TRANSFORM \
+    CTL_CODE(FILE_DEVICE_SENTRYONE, 0x809, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+
+// Maximum range length accepted per IOCTL_SENTRYONE_TRANSFORM_RANGE call (16 MB)
+#define SENTRYONE_MAX_TRANSFORM_RANGE  (16UL * 1024UL * 1024UL)
+
 // ----------------------------------------------------------------------------
 // Volume Protection State Machine
 //
@@ -104,3 +119,45 @@ typedef struct _SENTRYONE_KEY_REQUEST {
 typedef struct _SENTRYONE_VOLUME_OP_REQUEST {
     ULONG VolumeId;
 } SENTRYONE_VOLUME_OP_REQUEST, * PSENTRYONE_VOLUME_OP_REQUEST;
+
+// Sent for IOCTL_SENTRYONE_BEGIN_TRANSFORM (passphrase fields only used when IsProtect is TRUE)
+typedef struct _SENTRYONE_TRANSFORM_BEGIN_REQUEST {
+    ULONG     VolumeId;
+    BOOLEAN   IsProtect;
+    UCHAR     Reserved[3];
+    ULONGLONG SessionId;
+    ULONG     PassphraseLength;
+    UCHAR     MaskedPassphrase[SENTRYONE_MAX_PASSPHRASE_LEN];
+} SENTRYONE_TRANSFORM_BEGIN_REQUEST, * PSENTRYONE_TRANSFORM_BEGIN_REQUEST;
+
+// Returned by IOCTL_SENTRYONE_BEGIN_TRANSFORM
+typedef struct _SENTRYONE_TRANSFORM_BEGIN_RESPONSE {
+    ULONGLONG PhysicalLength;
+    ULONGLONG UsableLength;
+    ULONG     HeaderSize;
+    ULONG     ReservedTail;
+    BOOLEAN   SparseMode;
+    UCHAR     Reserved[7];
+} SENTRYONE_TRANSFORM_BEGIN_RESPONSE, * PSENTRYONE_TRANSFORM_BEGIN_RESPONSE;
+
+// Sent for IOCTL_SENTRYONE_TRANSFORM_RANGE
+typedef struct _SENTRYONE_TRANSFORM_RANGE_REQUEST {
+    ULONG     VolumeId;
+    BOOLEAN   Encrypt;
+    UCHAR     Reserved[3];
+    ULONGLONG Offset;
+    ULONGLONG Length;
+} SENTRYONE_TRANSFORM_RANGE_REQUEST, * PSENTRYONE_TRANSFORM_RANGE_REQUEST;
+
+// Returned by IOCTL_SENTRYONE_TRANSFORM_RANGE
+typedef struct _SENTRYONE_TRANSFORM_RANGE_RESPONSE {
+    ULONGLONG BytesRead;
+    ULONGLONG BytesWritten;
+} SENTRYONE_TRANSFORM_RANGE_RESPONSE, * PSENTRYONE_TRANSFORM_RANGE_RESPONSE;
+
+// Sent for IOCTL_SENTRYONE_END_TRANSFORM
+typedef struct _SENTRYONE_TRANSFORM_END_REQUEST {
+    ULONG   VolumeId;
+    BOOLEAN Commit;
+    UCHAR   Reserved[3];
+} SENTRYONE_TRANSFORM_END_REQUEST, * PSENTRYONE_TRANSFORM_END_REQUEST;

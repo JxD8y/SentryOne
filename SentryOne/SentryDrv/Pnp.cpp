@@ -64,19 +64,29 @@
         KeReleaseSpinLock(&g_VolumeListLock, oldIrql);
 
         PSENTRYONE_CRYPTO_KEY oldKey = NULL;
+        PSENTRYONE_CRYPTO_KEY oldTransformKey = NULL;
         KeAcquireSpinLock(&volExt->StateLock, &oldIrql);
         volExt->VolumeStarted = FALSE;
         oldKey = volExt->CryptoKey;
         volExt->CryptoKey = NULL;
+        oldTransformKey = volExt->TransformKey;
+        volExt->TransformKey = NULL;
+        volExt->TransformActive = FALSE;
+        volExt->TransformOwner = NULL;
+        volExt->TransitionInProgress = FALSE;
         volExt->HasKey = FALSE;
         volExt->KdfIterations = 0;
+        volExt->TransformKdfIterations = 0;
         RtlSecureZeroMemory(volExt->KeySalt, sizeof(volExt->KeySalt));
         RtlSecureZeroMemory(volExt->KeyVerifier, sizeof(volExt->KeyVerifier));
+        RtlSecureZeroMemory(volExt->TransformSalt, sizeof(volExt->TransformSalt));
+        RtlSecureZeroMemory(volExt->TransformVerifier, sizeof(volExt->TransformVerifier));
         if (volExt->State == SentryOneStateProtectedUnlocked) {
             volExt->State = SentryOneStateProtectedLocked;
         }
         KeReleaseSpinLock(&volExt->StateLock, oldIrql);
 
+        ReleaseCryptoKey(oldTransformKey);
         ReleaseCryptoKey(oldKey);
 
         IoSkipCurrentIrpStackLocation(Irp);
@@ -97,19 +107,29 @@
 
         // 2. Detach active crypto key and scrub metadata
         PSENTRYONE_CRYPTO_KEY oldKey = NULL;
+        PSENTRYONE_CRYPTO_KEY oldTransformKey = NULL;
         KeAcquireSpinLock(&volExt->StateLock, &oldIrql);
         oldKey = volExt->CryptoKey;
         volExt->CryptoKey = NULL;
+        oldTransformKey = volExt->TransformKey;
+        volExt->TransformKey = NULL;
+        volExt->TransformActive = FALSE;
+        volExt->TransformOwner = NULL;
+        volExt->TransitionInProgress = FALSE;
         volExt->HasKey = FALSE;
         volExt->KdfIterations = 0;
+        volExt->TransformKdfIterations = 0;
         RtlSecureZeroMemory(volExt->KeySalt, sizeof(volExt->KeySalt));
         RtlSecureZeroMemory(volExt->KeyVerifier, sizeof(volExt->KeyVerifier));
+        RtlSecureZeroMemory(volExt->TransformSalt, sizeof(volExt->TransformSalt));
+        RtlSecureZeroMemory(volExt->TransformVerifier, sizeof(volExt->TransformVerifier));
         KeReleaseSpinLock(&volExt->StateLock, oldIrql);
 
         // 3. Wait for all other active IRPs on this device to finish
         IoReleaseRemoveLockAndWait(&volExt->RemoveLock, Irp);
 
         // 4. Destroy key context at PASSIVE_LEVEL once no active I/O can reference it
+        ReleaseCryptoKey(oldTransformKey);
         ReleaseCryptoKey(oldKey);
 
         // 5. Forward IRP_MN_REMOVE_DEVICE down the stack
