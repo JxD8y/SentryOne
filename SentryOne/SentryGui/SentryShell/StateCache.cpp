@@ -5,7 +5,33 @@
 static SRWLOCK g_CacheLock = SRWLOCK_INIT;
 static ULONGLONG g_LastRefreshTick = 0;
 static bool g_DriverAvailable = false;
+static bool g_DriverAccessDenied = false;
 static SENTRYONE_VOLUME_STATE g_DriveStates[26] = {};
+
+static bool ReadSingleRegistryDriveState(WCHAR driveLetter, SENTRYONE_VOLUME_STATE& outState)
+{
+    outState = SentryOneStateUnprotected;
+    if (driveLetter < L'A' || driveLetter > L'Z')
+        return false;
+
+    WCHAR name[2] = { driveLetter, L'\0' };
+    DWORD value = 0;
+    DWORD size = sizeof(value);
+    LONG res = RegGetValueW(
+        HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\SentryOne\\VolumeStates",
+        name,
+        RRF_RT_REG_DWORD,
+        nullptr,
+        &value,
+        &size);
+    if (res == ERROR_SUCCESS && value <= SentryOneStateProtectedLocked)
+    {
+        outState = (SENTRYONE_VOLUME_STATE)value;
+        return true;
+    }
+    return false;
+}
 
 static void LoadRegistryDriveStates(SENTRYONE_VOLUME_STATE outStates[26])
 {
@@ -54,7 +80,7 @@ static void RefreshCacheIfNeeded(bool forceRefresh)
 
         SENTRYONE_QUERY_RESPONSE resp = {};
         DWORD err = ERROR_SUCCESS;
-        if (SentryClient::QueryVolumes(resp, &err))
+        if (!g_DriverAccessDenied && SentryClient::QueryVolumes(resp, &err))
         {
             g_DriverAvailable = true;
             for (ULONG i = 0; i < resp.Count; i++)
@@ -73,7 +99,9 @@ static void RefreshCacheIfNeeded(bool forceRefresh)
         else
         {
             // Explorer runs unelevated while SentryDrv control device requires Admin;
-            // fall back to read-only state cache written by elevated SentryGui.exe.
+            // remember ACCESS_DENIED so we stop issuing doomed CreateFileW calls on every action.
+            if (err == ERROR_ACCESS_DENIED)
+                g_DriverAccessDenied = true;
             g_DriverAvailable = false;
             LoadRegistryDriveStates(g_DriveStates);
         }
@@ -91,6 +119,19 @@ bool IsDriveRootPath(LPCWSTR path, WCHAR outRoot[4])
         return false;
 
     return SentryClient::NormalizeDriveRoot(path, outRoot);
+}
+
+static bool ProbeVolumeAccessDenied(LPCWSTR root)
+{
+    if (!root || SentryClient::IsSystemDrive(root))
+        return false;
+
+    DWORD attrs = GetFileAttributesW(root);
+    if (attrs == INVALID_FILE_ATTRIBUTES)
+    {
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    return false;
 }
 
 bool GetCachedDriveState(LPCWSTR path, SENTRYONE_VOLUME_STATE& outState, bool forceRefresh)
@@ -113,6 +154,91 @@ bool GetCachedDriveState(LPCWSTR path, SENTRYONE_VOLUME_STATE& outState, bool fo
     AcquireSRWLockShared(&g_CacheLock);
     outState = g_DriveStates[idx];
     ReleaseSRWLockShared(&g_CacheLock);
+    return true;
+}
+
+bool ResolveDriveStateForAction(LPCWSTR path, WCHAR outRoot[4], SENTRYONE_VOLUME_STATE& outState)
+{
+    outState = SentryOneStateUnprotected;
+    if (!IsDriveRootPath(path, outRoot))
+        return false;
+
+    if (!SentryClient::IsMountedBlockDrive(outRoot))
+        return false;
+
+    int idx = outRoot[0] - L'A';
+    if (idx < 0 || idx >= 26)
+        return false;
+
+    RefreshCacheIfNeeded(true);
+
+    bool driverLive = false;
+    AcquireSRWLockShared(&g_CacheLock);
+    outState = g_DriveStates[idx];
+    driverLive = g_DriverAvailable;
+    ReleaseSRWLockShared(&g_CacheLock);
+
+    // Explorer runs unelevated and cannot query SentryDrv directly. If the
+    // registry cache is missing or stale (e.g., before SentryGui has been
+    // opened after boot/reboot), detect locked volumes via ACCESS_DENIED.
+    if (!driverLive &&
+        outState != SentryOneStateProtectedLocked &&
+        !SentryClient::IsSystemDrive(outRoot) &&
+        ProbeVolumeAccessDenied(outRoot))
+    {
+        outState = SentryOneStateProtectedLocked;
+    }
+
+    return true;
+}
+
+bool ResolveDriveStateFast(LPCWSTR path, WCHAR outRoot[4], SENTRYONE_VOLUME_STATE& outState)
+{
+    outState = SentryOneStateUnprotected;
+    if (!IsDriveRootPath(path, outRoot))
+        return false;
+
+    if (SentryClient::IsSystemDrive(outRoot))
+        return true;
+
+    if (!SentryClient::IsMountedBlockDrive(outRoot))
+        return false;
+
+    int idx = outRoot[0] - L'A';
+    if (idx < 0 || idx >= 26)
+        return false;
+
+    bool accessDenied = false;
+    bool driverLive = false;
+    AcquireSRWLockShared(&g_CacheLock);
+    accessDenied = g_DriverAccessDenied;
+    driverLive = g_DriverAvailable;
+    if (driverLive)
+        outState = g_DriveStates[idx];
+    ReleaseSRWLockShared(&g_CacheLock);
+
+    if (accessDenied)
+    {
+        // Fast path for unelevated Explorer: single registry value read, zero driver syscalls.
+        ReadSingleRegistryDriveState(outRoot[0], outState);
+    }
+    else if (!driverLive)
+    {
+        // First time only: probe cache (will record g_DriverAccessDenied if unelevated).
+        RefreshCacheIfNeeded(false);
+        AcquireSRWLockShared(&g_CacheLock);
+        outState = g_DriveStates[idx];
+        driverLive = g_DriverAvailable;
+        ReleaseSRWLockShared(&g_CacheLock);
+    }
+
+    if (!driverLive &&
+        outState != SentryOneStateProtectedLocked &&
+        ProbeVolumeAccessDenied(outRoot))
+    {
+        outState = SentryOneStateProtectedLocked;
+    }
+
     return true;
 }
 

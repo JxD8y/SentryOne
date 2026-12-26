@@ -1,4 +1,5 @@
 #include "SentryShell.h"
+#include "../DriverClient.h"
 #include <strsafe.h>
 #include <vector>
 
@@ -70,36 +71,67 @@ public:
 
         if (!pdtobj) return E_INVALIDARG;
 
+        WCHAR path[MAX_PATH + 1] = {};
+        bool gotSinglePath = false;
+
         FORMATETC fe = { CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
         STGMEDIUM sm = {};
         HRESULT hr = pdtobj->GetData(&fe, &sm);
-        if (FAILED(hr)) return hr;
-
-        HDROP hDrop = (HDROP)GlobalLock(sm.hGlobal);
-        if (hDrop)
+        if (SUCCEEDED(hr))
         {
-            UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
-            if (count == 1)
+            HDROP hDrop = (HDROP)GlobalLock(sm.hGlobal);
+            if (hDrop)
             {
-                WCHAR path[MAX_PATH + 1] = {};
-                if (DragQueryFileW(hDrop, 0, path, MAX_PATH) > 0)
+                UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+                if (count == 1 && DragQueryFileW(hDrop, 0, path, MAX_PATH) > 0)
                 {
-                    if (IsDriveRootPath(path, m_DriveRoot) && GetCachedDriveState(m_DriveRoot, m_State, true))
+                    gotSinglePath = true;
+                }
+                GlobalUnlock(sm.hGlobal);
+            }
+            ReleaseStgMedium(&sm);
+        }
+        else
+        {
+            // Fallback for Explorer views that supply IShellItemArray instead of CF_HDROP
+            IShellItemArray* psia = nullptr;
+            if (SUCCEEDED(SHCreateShellItemArrayFromDataObject(pdtobj, IID_PPV_ARGS(&psia))) && psia)
+            {
+                DWORD count = 0;
+                if (SUCCEEDED(psia->GetCount(&count)) && count == 1)
+                {
+                    IShellItem* item = nullptr;
+                    if (SUCCEEDED(psia->GetItemAt(0, &item)) && item)
                     {
-                        m_HasDrive = true;
+                        LPWSTR itemPath = nullptr;
+                        if ((SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &itemPath)) ||
+                             SUCCEEDED(item->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &itemPath))) && itemPath)
+                        {
+                            if (SUCCEEDED(StringCchCopyW(path, ARRAYSIZE(path), itemPath)))
+                                gotSinglePath = true;
+                            CoTaskMemFree(itemPath);
+                        }
+                        item->Release();
                     }
                 }
+                psia->Release();
             }
-            GlobalUnlock(sm.hGlobal);
         }
-        ReleaseStgMedium(&sm);
+
+        if (gotSinglePath &&
+            IsDriveRootPath(path, m_DriveRoot) &&
+            !SentryClient::IsSystemDrive(m_DriveRoot) &&
+            ResolveDriveStateForAction(m_DriveRoot, m_DriveRoot, m_State))
+        {
+            m_HasDrive = true;
+        }
 
         return m_HasDrive ? S_OK : E_FAIL;
     }
 
     STDMETHODIMP QueryContextMenu(HMENU hmenu, UINT indexMenu, UINT idCmdFirst, UINT idCmdLast, UINT uFlags) override
     {
-        if (!m_HasDrive || (uFlags & CMF_DEFAULTONLY))
+        if (!m_HasDrive || (uFlags & CMF_DEFAULTONLY) || SentryClient::IsSystemDrive(m_DriveRoot))
             return MAKE_HRESULT(SEVERITY_SUCCESS, 0, 0);
 
         UINT needed = (m_State == SentryOneStateProtectedUnlocked) ? 2u : 1u;

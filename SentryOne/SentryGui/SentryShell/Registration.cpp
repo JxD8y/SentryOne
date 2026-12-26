@@ -130,6 +130,7 @@ STDAPI DllRegisterServer()
     ok &= SetRegString(HKEY_CLASSES_ROOT, L"Drive\\shell\\SentryOneOpen", nullptr, L"Open");
     ok &= SetRegString(HKEY_CLASSES_ROOT, L"Drive\\shell\\SentryOneOpen", L"Position", L"Top");
     ok &= SetRegString(HKEY_CLASSES_ROOT, L"Drive\\shell\\SentryOneOpen", L"MultiSelectModel", L"Single");
+    ok &= SetRegString(HKEY_CLASSES_ROOT, L"Drive\\shell\\SentryOneOpen\\command", nullptr, L"");
     ok &= SetRegString(HKEY_CLASSES_ROOT, L"Drive\\shell\\SentryOneOpen\\command", L"DelegateExecute", guidStr);
     ok &= SetRegString(HKEY_CLASSES_ROOT, L"Drive\\shell", nullptr, L"SentryOneOpen");
 
