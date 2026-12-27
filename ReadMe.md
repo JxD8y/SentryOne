@@ -1,6 +1,6 @@
 <!-- Icon Placeholder: replace src with your icon/logo path (e.g. SentryGui/sn.ico or a PNG) -->
 <p align="center">
-  <img src="path/to/sentryone-icon.png" alt="SentryOne Icon" width="96" height="96" />
+  <img src=".github/images/Sentryone.png" alt="SentryOne Icon" width="150" height="150" />
 </p>
 
 <h1 align="center">SentryOne</h1>
@@ -9,15 +9,13 @@
   A small learning project exploring Windows kernel-mode volume encryption (WDM), CNG cryptography, and Explorer COM shell extensions.
 </p>
 
----
-
 ## What Is SentryOne?
 
-SentryOne is a hobby project built to understand how transparent, volume-level disk encryption actually works under the hood on Windows. It pairs a WDM Volume class upper filter driver (`SentryDrv.sys`) using **AES-256-XTS** with a lightweight user-mode UI (`SentryGui.exe`) and a Windows Explorer COM extension (`SentryShell.dll`) — without a custom background service.
+SentryOne is a hobby project i built to understand how transparent, volume-level disk encryption actually works under the hood on Windows. It pairs a WDM Volume class upper filter driver (`SentryDrv.sys`) using **AES-256-XTS** with a lightweight user-mode UI (`SentryGui.exe`) and a Windows Explorer COM extension (`SentryShell.dll`) — without a custom background service.
 
 ### How It Compares to BitLocker & Similar Tools
 
-To be completely honest, **I am not trying to reinvent the wheel here.** Mature tools like **BitLocker**, **VeraCrypt**, and similar disk encryption software are far more secure, thoroughly audited, battle-tested, and feature-complete (TPM integration, pre-boot OS encryption, crash resilience, hardware signing, enterprise recovery, and more). SentryOne is simply a stripped-down, readable experiment to learn how those pieces interact inside Windows — **never a replacement for them.**
+**I am not trying to reinvent the wheel here.** Mature tools like **BitLocker**, **VeraCrypt**, and similar disk encryption software are far more secure, thoroughly audited, battle-tested, and feature-complete (TPM integration, pre-boot OS encryption, crash resilience, hardware signing, enterprise recovery, and more). SentryOne is simply a stripped-down, readable experiment to learn how those pieces interact inside Windows — **never a replacement for them.**
 
 ---
 
@@ -86,23 +84,20 @@ flowchart TB
 ---
 
 ## UI Screenshots
-
----
+<p align="left">
+  <img src=".github/images/decrypt.png" alt="decrypting ui" width="300" height="600" />
+</p>
 
 ## Detailed Guides & Modules
 
 If you are also exploring Windows kernel drivers or COM shell extensions, this repository includes detailed step-by-step guides inside the two core modules:
 
 - **[`SentryDrv/ReadMe.md`](SentryDrv/ReadMe.md)** — Covers the WDM Volume upper filter driver (`SentryDrv.sys`): dual Control/Filter device roles, PnP lifecycle & `IO_REMOVE_LOCK`, kernel-mode CNG (`AES-256-XTS` + `PBKDF2-HMAC-SHA256`), dual 4 KB tail headers with v4 VMK key slots (passphrase + recovery key + instant passphrase reset), shadow MDLs, sparse in-place transformation, and session nonce masking.
+  
 - **[`SentryGui/SentryShell/ReadMe.md`](SentryGui/SentryShell/ReadMe.md)** — Includes a concise COM & Shell Extension recap alongside the full `SentryShell.dll` walkthrough: `IClassFactory` & exports, Registry registration (overlay priority, `DelegateExecute`, BitLocker verb quirk), unelevated state caching with `ACCESS_DENIED` fallback, locked/unlocked icon overlays, right-click context menus, and out-of-process `SentryGui.exe` launching.
-- **`SentryGui/`** *(user-mode app)* — Out-of-process ImGui + DirectX 11 interface (`SentryGui.cpp`), shared IOCTL client (`DriverClient`), and in-place volume transformation progress helper (`VolumeProgress`).
-- **[`shared.h`](shared.h)** — Shared IOCTL codes, structs, and constants used across kernel and user mode.
 
 ---
 
-## Contact
+## Feedback & Contributions
 
-Questions, feedback, or suggestions are always welcome — feel free to reach out:
-
-- **GitHub:** [JxD8y/SentryOne](https://github.com/JxD8y/SentryOne)
-- **Email:** jxvzd@proton.me
+If you run into a bug, have an idea, or just want to say something broke, feel free to open an [Issue](https://github.com/JxD8y/SentryOne/issues). Pull requests are always welcome too.
