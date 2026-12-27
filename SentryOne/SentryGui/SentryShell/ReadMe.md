@@ -1,340 +1,208 @@
-# SentryOne Explorer Integration (`SentryShell.dll` & `SentryGui.exe`)
+# SentryShell — Engineering Guide
 
-The SentryOne Explorer integration provides native Windows Explorer support for `SentryDrv.sys` volumes: **padlock icon overlays**, **state-aware drive right-click menus**, **double-click unlock interception**, **native Explorer file migration progress (`IProgressDialog`)**, and an **out-of-process ImGui + DirectX 11 manager/auth UI** — all with **no custom background service**.
+`SentryShell.dll` is an in-process Windows **COM Shell Extension DLL** loaded directly by `explorer.exe` to add **lock/unlock icon overlays**, **right-click context menu actions**, and **double-click unlock interception** to mounted drives — while keeping all UI and elevated driver operations out-of-process inside `SentryGui.exe`.
 
 ---
 
 ## Table of Contents
 
-1. [Why This Architecture Exists](#why-this-architecture-exists)
-2. [How It Works (Architecture & Data Flow)](#how-it-works-architecture--data-flow)
-3. [Project File Map](#project-file-map)
-4. [COM Identities, Registry Layout & CLI Contract](#com-identities-registry-layout--cli-contract)
-5. [In-Depth Function Reference — `SentryShell.dll`](#in-depth-function-reference--sentryshelldll)
-   - [dllmain.cpp](#dllmaincpp)
-   - [OverlayHandlers.cpp](#overlayhandlerscpp)
-   - [ContextMenu.cpp](#contextmenucpp)
-   - [ExecuteCommand.cpp](#executecommandcpp)
-   - [StateCache.cpp](#statecachecpp)
-   - [Registration.cpp](#registrationcpp)
-6. [In-Depth Function Reference — Shared Client (`DriverClient.cpp`)](#in-depth-function-reference--shared-client-driverclientcpp)
-7. [In-Depth Function Reference — Migration UI (`VolumeProgress.cpp`)](#in-depth-function-reference--migration-ui-volumeprogresscpp)
-8. [In-Depth Function Reference — Manager & Prompt UI (`SentryGui.cpp`)](#in-depth-function-reference--manager--prompt-ui-sentryguicpp)
-9. [Build, Registration & Usage](#build-registration--usage)
-10. [Known Limitations & Open Audit Findings](#known-limitations--open-audit-findings)
+1. [COM & Shell Extension Essentials](#com--shell-extension-essentials)
+2. [Architecture & Module Map](#architecture--module-map)
+3. [DLL Entry, Exports & Class Factory](#1-dll-entry-exports--class-factory)
+4. [Registry Registration & Explorer Integration](#2-registry-registration--explorer-integration)
+5. [Unelevated State Cache & Fallback Detection](#3-unelevated-state-cache--fallback-detection)
+6. [Drive Icon Overlays](#4-drive-icon-overlays)
+7. [Right-Click Context Menu](#5-right-click-context-menu)
+8. [Double-Click Open Intercept (`DelegateExecute`)](#6-double-click-open-intercept-delegateexecute)
+9. [Out-of-Process Launching & Build/Registration](#7-out-of-process-launching--buildregistration)
+10. [Known Limitations & Design Trade-offs](#known-limitations--design-trade-offs)
 
 ---
 
-## Why This Architecture Exists
+## COM & Shell Extension Essentials
 
-Integrating a kernel encryption driver into Windows Explorer introduces three competing constraints:
+Windows Explorer is extended through **Component Object Model (COM)** plugins — plain DLLs that Explorer loads directly into its own process (`explorer.exe`) and talks to through binary interface contracts rather than exported C++ classes.
 
-1. **Explorer stability**: Loading DirectX 11, ImGui, fonts, or heavy UI frameworks inside `explorer.exe` risks GPU driver crashes, memory bloat, and shell hangs. Therefore, `SentryShell.dll` is a minimal, pure Win32/COM DLL with **zero UI/GPU dependencies**. All prompts, migration, and privileged actions run out-of-process in `SentryGui.exe`.
-2. **Privilege boundary (UAC)**: `explorer.exe` runs unelevated, while `\\.\SentryOneControl` enforces `SDDL_DEVOBJ_SYS_ALL_ADM_ALL` (Admin/SYSTEM only). Rather than adding a background service or weakening the driver's SDDL, elevated `SentryGui.exe` publishes drive states to read-only `HKLM\SOFTWARE\SentryOne\VolumeStates`. `SentryShell.dll` queries the driver directly if permitted (e.g., an elevated shell) and seamlessly falls back to the registry cache when unelevated.
-3. **Explorer responsiveness**: `IShellIconOverlayIdentifier::IsMemberOf` is called for *every* visible item in Explorer. `SentryShell.dll` rejects any path that is not a 2–3 character drive root (`C:` / `C:\`) in `O(1)` before touching locks, the driver, or the registry, and caches drive states behind an `SRWLOCK` with a short TTL (`1000 ms` driver / `2500 ms` registry).
+1. **GUIDs identify classes and interfaces:** A **CLSID** uniquely identifies a concrete class you provide (e.g. `CLSID_SentryLockedOverlay` = `{A7E3C1D0-4F2B-4A8E-9C1D-100000000001}`), while an **IID** identifies an interface contract (e.g. `IID_IContextMenu`).
+2. **Every COM object starts with `IUnknown`:** It defines three methods that every class in `SentryShell` implements:
+   - `QueryInterface(riid, ppv)` — asks the object *"do you support interface `riid`?"*. If yes, it writes the matching interface pointer, calls `AddRef()`, and returns `S_OK`; otherwise it sets `*ppv = nullptr` and returns `E_NOINTERFACE`.
+   - `AddRef()` — atomically increments the object's reference count (`InterlockedIncrement`).
+   - `Release()` — atomically decrements the reference count (`InterlockedDecrement`) and runs `delete this` when it hits `0`.
+3. **Every `AddRef` must be balanced by a `Release`:** Because `explorer.exe` and your DLL share pointers across calls, COM uses reference counting instead of manual `delete`. Every class here also calls `DllAddRef()` in its constructor and `DllRelease()` in its destructor so Explorer knows when it is safe to unload `SentryShell.dll`.
+4. **Factories construct objects:** Explorer never calls `new` on your C++ types. Instead, it calls your DLL's exported `DllGetClassObject(clsid, IID_IClassFactory, &factory)`, then calls `factory->CreateInstance(nullptr, desiredIid, &obj)`.
+5. **The Registry tells Explorer what exists:** Each CLSID is registered under `HKEY_CLASSES_ROOT\CLSID\{GUID}\InprocServer32` pointing to the full path of `SentryShell.dll`, with `ThreadingModel = "Apartment"` (meaning COM guarantees calls arrive on a single-threaded apartment, avoiding arbitrary cross-thread UI races on a single object instance).
+6. **`HRESULT` encodes outcomes:** `S_OK` (`0`) means success (or *"yes"* for `IsMemberOf`), `S_FALSE` (`1`) means *"no / not a member"* (still a non-error `SUCCEEDED` code!), and negative values like `E_NOINTERFACE`, `E_INVALIDARG`, `E_FAIL`, or `E_OUTOFMEMORY` indicate errors.
+7. **In-process means high stakes:** Because `SentryShell.dll` runs inside `explorer.exe` (and usually **unelevated** as the normal user), it must never crash, never block Explorer with slow I/O, never assume Admin access to the kernel driver, and never pull heavy UI/Direct3D stacks (`ImGui`, `D3D11`) into `explorer.exe`.
 
 ---
 
-## How It Works (Architecture & Data Flow)
+## Architecture & Module Map
 
 ```mermaid
 flowchart LR
-    EX["explorer.exe\n(unelevated)"]
+    EXP["explorer.exe\n(Unelevated Shell)"]
+    REG["Windows Registry\n(CLSID, Overlays, Drive\\shell,\nHKLM\\SOFTWARE\\SentryOne\\VolumeStates)"]
+    DLL["SentryShell.dll\n(4 COM Classes)"]
+    DRV["SentryDrv Control Device\n(Admin Only)"]
+    GUI["SentryGui.exe\n(Out-of-Process, Elevated)"]
 
-    subgraph SHELL["SentryShell.dll (In-Proc COM, no D3D/ImGui)"]
-        OV["OverlayHandlers\nIShellIconOverlayIdentifier\n(locked.ico / unlocked.ico)"]
-        CM["ContextMenu\nIShellExtInit + IContextMenu"]
-        EC["ExecuteCommand\nIExecuteCommand\n(Drive\\shell default verb)"]
-        SC["StateCache\nSRWLOCK + TTL cache"]
-    end
-
-    REG["HKLM\\SOFTWARE\\SentryOne\\VolumeStates\n(REG_DWORD per drive letter A-Z)"]
-
-    subgraph GUI["SentryGui.exe (Out-of-Proc, runas)"]
-        UI["ImGui + DX11 UI\nManager / Unlock / Protect / Lock / Unprotect"]
-        VP["VolumeProgress\nNative IProgressDialog migration"]
-        DC["DriverClient\nShared Win32 IOCTL wrapper"]
-    end
-
-    DRV["\\\\.\\SentryOneControl\n(SentryDrv.sys)"]
-
-    EX --> OV & CM & EC
-    OV & CM & EC --> SC
-    SC -. "if elevated" .-> DC
-    SC -. "fallback (unelevated)" .-> REG
-    CM & EC -- "ShellExecuteExW (runas)" --> UI
-    UI --> VP & DC
-    UI -- "PublishVolumeStatesToRegistry" --> REG
-    VP --> DC
-    DC -- "IOCTLs (Admin/SYSTEM)" --> DRV
+    REG -. "Discovery & cached state" .-> EXP
+    EXP -- "DllGetClassObject\nOverlay / Menu / Execute" --> DLL
+    DLL -- "State lookup\n(registry / ACCESS_DENIED fallback)" --> REG
+    DLL -. "First probe only\n(returns ACCESS_DENIED if unelevated)" .-> DRV
+    DLL -- "ShellExecuteExW (runas)\n--protect / --unlock / --lock / --unprotect" --> GUI
 ```
 
-### End-to-End Flows
-
-- **Overlay Rendering**: Explorer calls `IsMemberOf("E:\\", ...)` → `IsDriveRootPath` accepts `"E:\\"` → `GetCachedDriveState` refreshes cache if stale (direct IOCTL or registry fallback) → returns `S_OK` only when the handler matches (`ProtectedLocked` for `locked.ico`, `ProtectedUnlocked` for `unlocked.ico`).
-- **Right-Click Menu**: Explorer calls `Initialize` with `CF_HDROP` → verifies single drive root & caches state → `QueryContextMenu` inserts only state-valid entries (Protect if unprotected, Unlock if locked, Lock + Turn Off Protection if unlocked) → `InvokeCommand` spawns elevated `SentryGui.exe` with the matching CLI flag.
-- **Double-Click / Open Drive**: Explorer invokes `Drive\shell\SentryOneOpen` via `DelegateExecute` → `CSentryExecuteCommand::Execute` checks cached state → if `ProtectedLocked`, launches elevated `SentryGui.exe --unlock ... --open-after` (which unlocks, dismounts to remount decrypted FS, updates registry, notifies Explorer, and opens the drive); otherwise calls `OpenDriveNormally` (`explorer.exe "X:\"`).
-- **Protect / Unprotect Migration**: `SentryGui.exe` runs `VolumeProgress` on a background worker thread with Windows' native `IProgressDialog`, staging files off the target volume to `%TEMP%\SentryOne_Stage_<pid>_<tick>`, dismounting, issuing `PROTECT_VOLUME` or `UNPROTECT_VOLUME`, and restoring files back onto the volume (preserving the staged folder if the volume reports RAW after the 4KB header shift).
-
----
-
-## Project File Map
-
-| File | Built Into | Responsibility |
-| --- | --- | --- |
-| `SentryShell/SentryShell.h` | `SentryShell.dll` | Icon resource IDs, CLSID declarations, `DllAddRef`/`DllRelease`, shared helper prototypes |
-| `SentryShell/dllmain.cpp` | `SentryShell.dll` | `DllMain`, CLSID definitions, `CClassFactory`, `DllGetClassObject`, `DllCanUnloadNow` |
-| `SentryShell/OverlayHandlers.cpp` | `SentryShell.dll` | `CSentryOverlayHandler` (`IShellIconOverlayIdentifier`) for locked & unlocked padlock badges |
-| `SentryShell/ContextMenu.cpp` | `SentryShell.dll` | `CSentryContextMenu` (`IShellExtInit`, `IContextMenu`) for drive context menus |
-| `SentryShell/ExecuteCommand.cpp` | `SentryShell.dll` | `CSentryExecuteCommand` (`IExecuteCommand`, `IObjectWithSelection`, `IInitializeCommand`) |
-| `SentryShell/StateCache.cpp` | `SentryShell.dll` | `SRWLOCK` TTL cache, registry fallback, `IsDriveRootPath`, `LaunchSentryGui`, `OpenDriveNormally` |
-| `SentryShell/Registration.cpp` | `SentryShell.dll` | `DllRegisterServer` / `DllUnregisterServer` (`regsvr32`) with default-verb backup & restore |
-| `SentryShell/SentryShell.def` | `SentryShell.dll` | Exports `DllCanUnloadNow`, `DllGetClassObject`, `DllRegisterServer`, `DllUnregisterServer` |
-| `SentryShell/SentryShell.rc` | `SentryShell.dll` | Embeds `res/locked.ico` (`101`), `res/unlocked.ico` (`102`), and version info |
-| `SentryShell/SentryShell.vcxproj` | `SentryShell.dll` | x64 DLL project (links `DriverClient.cpp`; zero ImGui/D3D11 dependencies) |
-| `DriverClient.h` / `DriverClient.cpp` | Both | Shared Win32 IOCTL wrapper, path normalization, dismount, shell notifications, error formatting |
-| `VolumeProgress.h` / `VolumeProgress.cpp` | `SentryGui.exe` | Two-phase backup/restore migration with native Explorer `IProgressDialog` |
-| `SentryGui.cpp` | `SentryGui.exe` | Out-of-process ImGui + DirectX 11 UI, CLI mode dispatcher, registry state publisher, `regsvr32` wrapper |
-
----
-
-## COM Identities, Registry Layout & CLI Contract
-
-### COM Classes (`dllmain.cpp`)
-
-| Symbol | CLSID | Interface(s) | Purpose |
-| --- | --- | --- | --- |
-| `CLSID_SentryLockedOverlay` | `{A7E3C1D0-4F2B-4A8E-9C1D-100000000001}` | `IShellIconOverlayIdentifier` | Amber closed padlock (`IDI_SENTRY_LOCKED = 101`) |
-| `CLSID_SentryUnlockedOverlay` | `{A7E3C1D0-4F2B-4A8E-9C1D-100000000002}` | `IShellIconOverlayIdentifier` | Emerald open padlock (`IDI_SENTRY_UNLOCKED = 102`) |
-| `CLSID_SentryContextMenu` | `{A7E3C1D0-4F2B-4A8E-9C1D-100000000003}` | `IShellExtInit`, `IContextMenu` | Right-click drive menu entries |
-| `CLSID_SentryOpenCommand` | `{A7E3C1D0-4F2B-4A8E-9C1D-100000000004}` | `IExecuteCommand`, `IObjectWithSelection`, `IInitializeCommand` | Intercepts drive double-click / Open |
-
-All four register `ThreadingModel = Apartment` under `HKCR\CLSID\{...}\InprocServer32` and add themselves to `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved`.
-
-### Registry Keys
-
-| Key | Value | Purpose |
-| --- | --- | --- |
-| `HKLM\...\Explorer\ShellIconOverlayIdentifiers\   SentryOneLocked` | `(Default)` = CLSID | Leading spaces prioritize overlay in Windows' 15-overlay cap |
-| `HKLM\...\Explorer\ShellIconOverlayIdentifiers\   SentryOneUnlocked` | `(Default)` = CLSID | Leading spaces prioritize overlay in Windows' 15-overlay cap |
-| `HKCR\Drive\shellex\ContextMenuHandlers\SentryOne` | `(Default)` = CLSID | Attaches context menu handler to drives |
-| `HKCR\Drive\shell` | `(Default)` = `SentryOneOpen` | Overrides default drive double-click verb |
-| `HKCR\Drive\shell\SentryOneOpen` | `ProgrammaticAccessOnly` = `""` | Keeps verb invokable for default double-click without duplicating `"Open"` in right-click menus |
-| `HKCR\Drive\shell\SentryOneOpen\command` | `DelegateExecute` = CLSID | Binds verb to `CLSID_SentryOpenCommand` |
-| `HKLM\SOFTWARE\SentryOne` | `PreviousDriveDefaultVerb` (`REG_SZ`) | Saved previous `Drive\shell` default verb (restored and deleted on uninstall) |
-| `HKLM\SOFTWARE\SentryOne\VolumeStates` | `A`..`Z` (`REG_DWORD`) | Cached `SENTRYONE_VOLUME_STATE` (`0`/`1`/`2`) written by elevated `SentryGui.exe` |
-
-### `SentryGui.exe` CLI Modes
-
-| Command | Behavior |
+| File | Responsibility |
 | --- | --- |
-| `SentryGui.exe` | Opens Manager UI listing all volumes |
-| `SentryGui.exe --unlock <Drive\|Id> [--open-after]` | Opens Unlock prompt; if `--open-after` is set, opens the drive in Explorer and exits after unlock |
-| `SentryGui.exe --protect <Drive\|Id>` | Opens Protect UI to enter passphrase and launch `IProgressDialog` migration |
-| `SentryGui.exe --unprotect <Drive\|Id>` | Opens Unprotect confirmation UI and launches `IProgressDialog` migration |
-| `SentryGui.exe --lock <Drive\|Id>` | Attempts headless dismount + lock and exits immediately on success; falls back to GUI on failure |
-| `SentryGui.exe --open <Drive>` | Unlocks (with `--open-after`) if locked; otherwise opens drive directly via `explorer.exe` and exits |
-| `SentryGui.exe --install-shell` | Runs elevated `regsvr32 /s SentryShell.dll` and exits with `0`/`1` |
-| `SentryGui.exe --uninstall-shell` | Runs elevated `regsvr32 /u /s SentryShell.dll` and exits with `0`/`1` |
+| [SentryShell.h](SentryShell.h) | CLSID declarations, resource icon IDs, `DllAddRef`/`DllRelease`, shared helper and factory prototypes |
+| [SentryShell.def](SentryShell.def) | Exports the 4 standard COM DLL entry points (`DllCanUnloadNow`, `DllGetClassObject`, `DllRegisterServer`, `DllUnregisterServer`) |
+| [dllmain.cpp](dllmain.cpp) | CLSID definitions, `DllMain`, `CClassFactory` (`IClassFactory`), `DllGetClassObject`, and `DllCanUnloadNow` |
+| [Registration.cpp](Registration.cpp) | `DllRegisterServer` / `DllUnregisterServer` writing and restoring CLSIDs, Approved list, overlays, context menu, and `DelegateExecute` verb |
+| [StateCache.cpp](StateCache.cpp) | Thread-safe TTL cache, Admin vs. unelevated fallback (`ACCESS_DENIED` latch + registry cache + `GetFileAttributesW` probe), `LaunchSentryGui`, `OpenDriveNormally` |
+| [OverlayHandlers.cpp](OverlayHandlers.cpp) | `CSentryOverlayHandler` (`IShellIconOverlayIdentifier`) for locked and unlocked drive badges |
+| [ContextMenu.cpp](ContextMenu.cpp) | `CSentryContextMenu` (`IShellExtInit` + `IContextMenu`) for right-click drive actions with premultiplied alpha icon bitmap |
+| [ExecuteCommand.cpp](ExecuteCommand.cpp) | `CSentryExecuteCommand` (`IExecuteCommand` + `IObjectWithSelection` + `IInitializeCommand` + `IObjectWithSite`) for double-click open interception |
+| [SentryShell.rc](SentryShell.rc) | Embeds `res\locked.ico` (101), `res\unlocked.ico` (102), `..\sn.ico` (103), and DLL version metadata |
+| [SentryShell.vcxproj](SentryShell.vcxproj) | C++20 `DynamicLibrary` (`Debug\|x64`, `Release\|x64`), compiling `..\DriverClient.cpp` and linking `shell32`, `ole32`, `advapi32`, `shlwapi`, `uuid` |
+
+### Registered COM Classes
+
+| CLSID | Friendly Name | Implements | Explorer Hook |
+| --- | --- | --- | --- |
+| `{A7E3C1D0-4F2B-4A8E-9C1D-100000000001}` | SentryOne Locked Volume Overlay | `IShellIconOverlayIdentifier` | `ShellIconOverlayIdentifiers\   SentryOneLocked` |
+| `{A7E3C1D0-4F2B-4A8E-9C1D-100000000002}` | SentryOne Unlocked Volume Overlay | `IShellIconOverlayIdentifier` | `ShellIconOverlayIdentifiers\   SentryOneUnlocked` |
+| `{A7E3C1D0-4F2B-4A8E-9C1D-100000000003}` | SentryOne Drive Context Menu | `IShellExtInit`, `IContextMenu` | `Drive\shellex\ContextMenuHandlers\SentryOne` |
+| `{A7E3C1D0-4F2B-4A8E-9C1D-100000000004}` | SentryOne Drive Open Handler | `IExecuteCommand`, `IObjectWithSelection`, `IInitializeCommand`, `IObjectWithSite` | `Drive\shell\SentryOneOpen\command\DelegateExecute` |
 
 ---
 
-## In-Depth Function Reference — `SentryShell.dll`
+## 1. DLL Entry, Exports & Class Factory
 
-### `dllmain.cpp`
+Explorer needs a standard COM entry point to create any of the four shell handlers on demand and know when the DLL has zero live objects left so it can unload safely.
 
-- **`DllMain(HMODULE hModule, DWORD ulReason, LPVOID lpReserved)`**: On `DLL_PROCESS_ATTACH`, saves `hModule` to `g_hModule` (so `GetModuleFileNameW` resolves `SentryShell.dll` rather than `explorer.exe`) and calls `DisableThreadLibraryCalls` to reduce loader overhead.
-- **`DllCanUnloadNow()`**: Returns `S_OK` when `g_DllRefCount == 0`, else `S_FALSE`. Every active COM object and `LockServer(TRUE)` holds a DLL refcount.
-- **`DllGetClassObject(REFCLSID rclsid, REFIID riid, void** ppv)`**: Validates `ppv`, maps `rclsid` to one of the four `HandlerKind` values (else `CLASS_E_CLASSNOTAVAILABLE`), allocates `CClassFactory` with `new (std::nothrow)`, queries `riid`, and releases the creator reference.
-- **`CClassFactory`**:
-  - Constructor/destructor call `DllAddRef()` / `DllRelease()`.
-  - `QueryInterface`: exposes `IID_IUnknown` and `IID_IClassFactory`.
-  - `AddRef` / `Release`: atomic refcount via `InterlockedIncrement` / `InterlockedDecrement`; deletes `this` at `0`.
-  - `CreateInstance`: rejects aggregation (`CLASS_E_NOAGGREGATION`) and delegates to `CreateOverlayHandler(true/false)`, `CreateContextMenuHandler`, or `CreateExecuteCommandHandler`.
-  - `LockServer`: calls `DllAddRef()` if `fLock` is true, else `DllRelease()`.
-
-### `OverlayHandlers.cpp`
-
-- **`CSentryOverlayHandler`**: Constructed with `bool m_ForLocked` (`true` for locked padlock, `false` for unlocked padlock). Tracks DLL lifetime via `DllAddRef`/`DllRelease`.
-  - `QueryInterface` / `AddRef` / `Release`: standard atomic COM implementation exposing `IID_IUnknown` and `IID_IShellIconOverlayIdentifier`.
-  - **`IsMemberOf(LPCWSTR pwszPath, DWORD dwAttrib)`**: Fast-rejects null or non-drive-root paths via `IsDriveRootPath`. Calls `GetCachedDriveState(root, state)` and returns `S_OK` iff `m_ForLocked && state == ProtectedLocked` or `!m_ForLocked && state == ProtectedUnlocked`.
-  - **`GetOverlayInfo(LPWSTR pwszIconFile, int cchMax, int* pIndex, DWORD* pdwFlags)`**: Writes full path of `SentryShell.dll` via `GetModuleFileNameW(g_hModule, ...)`, sets `*pIndex = -(IDI_SENTRY_LOCKED or IDI_SENTRY_UNLOCKED)` (negative means resource ID), and sets `*pdwFlags = ISIOI_ICONFILE | ISIOI_ICONINDEX`.
-  - **`GetPriority(int* pPriority)`**: Returns `0` (highest priority in Explorer's `0..100` scale).
-- **`CreateOverlayHandler(bool forLocked, REFIID riid, void** ppv)`**: Factory helper allocating `CSentryOverlayHandler` with `new (std::nothrow)`.
-
-### `ContextMenu.cpp`
-
-- **`CSentryContextMenu`**: Implements `IShellExtInit` and `IContextMenu`. Holds `m_DriveRoot[4]`, `m_State`, `m_HasDrive`, and `m_CmdMap` (maps menu item offsets to `CmdProtect`, `CmdUnlock`, `CmdLock`, `CmdUnprotect`).
-  - `QueryInterface` / `AddRef` / `Release`: standard atomic COM implementation exposing `IUnknown`, `IShellExtInit`, and `IContextMenu`.
-  - **`Initialize(PCIDLIST_ABSOLUTE pidlFolder, IDataObject* pdtobj, HKEY hkeyProgID)`**: Resets previous state, requests `CF_HDROP` (`TYMED_HGLOBAL`) from `pdtobj`, locks `sm.hGlobal`, checks `DragQueryFileW(hDrop, 0xFFFFFFFF, ...) == 1`, retrieves the single path, verifies it via `IsDriveRootPath`, and caches its state with `GetCachedDriveState`. Always unlocks and calls `ReleaseStgMedium`. Returns `S_OK` only if a single drive root was selected.
-  - **`QueryContextMenu(HMENU hmenu, UINT indexMenu, UINT idCmdFirst, UINT idCmdLast, UINT uFlags)`**: Returns `0` items when `!m_HasDrive`, `CMF_DEFAULTONLY`, or `idCmdLast - idCmdFirst + 1` lacks space for the required items (`2` when unlocked, `1` otherwise). Inserts separators around state-appropriate menu items:
-    - `ProtectedLocked` → **Unlock Drive with SentryOne...** (`CmdUnlock`)
-    - `ProtectedUnlocked` → **Lock Drive (SentryOne)** (`CmdLock`) + **Turn Off SentryOne Protection...** (`CmdUnprotect`)
-    - `Unprotected` → **Protect Drive with SentryOne...** (`CmdProtect`)
-    Returns `MAKE_HRESULT(SEVERITY_SUCCESS, 0, nextOffset)`.
-  - **`InvokeCommand(CMINVOKECOMMANDINFO* pici)`**: Rejects null/uninitialized calls, non-integer `lpVerb` via `!IS_INTRESOURCE(pici->lpVerb)` (safe on x64 pointers), and non-integer Unicode `lpVerbW` when `CMINVOKECOMMANDINFOEX` + `CMIC_MASK_UNICODE` is passed. Validates `LOWORD(pici->lpVerb) < m_CmdMap.size()`, formats unquoted CLI arguments (`--protect E:\`, `--unlock E:\`, `--lock E:\`, `--unprotect E:\` so `CommandLineToArgvW` does not escape a closing quote), and spawns elevated `SentryGui.exe` via `LaunchSentryGui(args, true)`.
-  - **`GetCommandString(UINT_PTR idCmd, UINT uType, UINT* pReserved, LPSTR pszName, UINT cchMax)`**: Returns status-bar help text for `GCS_HELPTEXTW` and `E_NOTIMPL` for other query types.
-- **`CreateContextMenuHandler(REFIID riid, void** ppv)`**: Factory helper.
-
-### `ExecuteCommand.cpp`
-
-- **`CSentryExecuteCommand`**: Implements `IExecuteCommand`, `IObjectWithSelection`, and `IInitializeCommand`. Destructor releases `m_Selection` and calls `DllRelease()`.
-  - `QueryInterface` / `AddRef` / `Release`: exposes all three interfaces plus `IUnknown`.
-  - **`Initialize(LPCWSTR pszCommandName, IPropertyBag* ppb)`**: No-op returning `S_OK`.
-  - **`SetSelection(IShellItemArray* psia)`**: Calls `AddRef()` on the incoming `psia` **before** releasing the old `m_Selection` (prevents COM self-assignment use-after-free).
-  - **`GetSelection(REFIID riid, void** ppv)`**: Queries `riid` from `m_Selection` if set, else `E_FAIL`.
-  - **`SetKeyState` / `SetParameters` / `SetPosition` / `SetShowWindow` / `SetNoShowUI` / `SetDirectory`**: No-op setters returning `S_OK`.
-  - **`Execute()`**: Iterates every item in `m_Selection`, fetches `SIGDN_FILESYSPATH`, and frees it with `CoTaskMemFree`. For drive roots (`IsDriveRootPath`), queries `GetCachedDriveState`: if `ProtectedLocked`, spawns elevated `SentryGui.exe --unlock <root> --open-after` (unquoted so `\"` does not corrupt parsing); otherwise calls `OpenDriveNormally(root)`. For any unexpected non-drive path, calls `ShellExecuteW(..., L"open", path, ...)`.
-- **`CreateExecuteCommandHandler(REFIID riid, void** ppv)`**: Factory helper.
-
-### `StateCache.cpp`
-
-- **`LoadRegistryDriveStates(SENTRYONE_VOLUME_STATE outStates[26])`**: Static helper opening `HKLM\SOFTWARE\SentryOne\VolumeStates` **once** per refresh and reading `REG_DWORD` values `A`–`Z` (validating `value <= SentryOneStateProtectedLocked`).
-- **`RefreshCacheIfNeeded()`**: Double-checked TTL cache guarded by `SRWLOCK g_CacheLock`:
-  - Takes a shared lock first; returns immediately if cache age < TTL (`1000 ms` when driver reachable, `2500 ms` in registry-fallback mode).
-  - Otherwise acquires the exclusive lock, re-checks TTL, resets `g_DriveStates[0..25]` to `Unprotected`, and attempts `SentryClient::QueryVolumes`.
-  - On success: sets `g_DriverAvailable = true` and populates drive letters via `NormalizeDriveColon`.
-  - On failure: sets `g_DriverAvailable = false` and populates `A`–`Z` via `LoadRegistryDriveStates`.
-- **`IsDriveRootPath(LPCWSTR path, WCHAR outRoot[4])`**: Fast-path guard rejecting null strings or lengths outside `2..3`, then delegating to `SentryClient::NormalizeDriveRoot`.
-- **`GetCachedDriveState(LPCWSTR path, SENTRYONE_VOLUME_STATE& outState)`**: Validates drive root, computes index `root[0] - L'A'`, calls `RefreshCacheIfNeeded()`, and reads `g_DriveStates[idx]` under shared `g_CacheLock`.
-- **`LaunchSentryGui(LPCWSTR arguments, bool elevate)`**: Resolves the directory containing `SentryShell.dll` via `GetModuleFileNameW(g_hModule, ...)` (verifying `0 < pathLen < MAX_PATH`), appends `SentryGui.exe`, and launches it via `ShellExecuteExW` (`runas` when `elevate == true`, else `open`).
-- **`OpenDriveNormally(LPCWSTR driveRoot)`**: Normalizes drive root and runs `ShellExecuteW(nullptr, L"open", L"explorer.exe", "\"X:\\\"", ...)` to avoid recursing into the `Drive\shell` default verb override.
-
-### `Registration.cpp`
-
-- **`SetRegString` / `ReadRegString`**: Thin Win32 registry helpers for `REG_SZ` write (with `RegCreateKeyExW`) and read (validating `type == REG_SZ`).
-- **`RegisterClsid(REFCLSID clsid, LPCWSTR friendlyName, LPCWSTR dllPath)`**: Creates `HKCR\CLSID\{guid}` (friendly name), `InprocServer32` (DLL path + `ThreadingModel = Apartment`), and adds `{guid}` to `HKLM\...\Shell Extensions\Approved`.
-- **`UnregisterClsid(REFCLSID clsid)`**: Deletes `HKCR\CLSID\{guid}` tree and removes `{guid}` from `Shell Extensions\Approved`.
-- **`DllRegisterServer()`**: Checks `GetModuleFileNameW` truncation (`0 < pathLen < MAX_PATH`), registers all four CLSIDs, checks every `SetRegString` return value (returning `E_FAIL` on failure), writes both `ShellIconOverlayIdentifiers` entries (with 3 leading spaces), registers `Drive\shellex\ContextMenuHandlers\SentryOne`, backs up any existing non-`SentryOneOpen` `Drive\shell` default value to `HKLM\SOFTWARE\SentryOne\PreviousDriveDefaultVerb`, creates `Drive\shell\SentryOneOpen` with `ProgrammaticAccessOnly = ""` and `DelegateExecute`, ensures `HKLM\SOFTWARE\SentryOne\VolumeStates` exists, and calls `SHChangeNotify(SHCNE_ASSOCCHANGED, ...)`.
-- **`DllUnregisterServer()`**: Deletes both overlay keys, the context menu key, and `Drive\shell\SentryOneOpen`. Restores `PreviousDriveDefaultVerb` if present (otherwise deletes `Drive\shell`'s default value), **deletes `PreviousDriveDefaultVerb`** from `HKLM\SOFTWARE\SentryOne`, unregisters all four CLSIDs, and notifies the shell.
+1. [SentryShell.def](SentryShell.def) exports the four required COM functions as `PRIVATE` symbols: `DllCanUnloadNow`, `DllGetClassObject`, `DllRegisterServer`, and `DllUnregisterServer`.
+2. [`DllMain`](dllmain.cpp#L98-L107) saves the DLL module handle in `g_hModule` on `DLL_PROCESS_ATTACH` and calls `DisableThreadLibraryCalls(hModule)` to skip unnecessary per-thread notifications inside `explorer.exe`.
+3. When Explorer wants a handler, it calls [`DllGetClassObject`](dllmain.cpp#L114-L137) with a `REFCLSID` and `REFIID`.
+4. `DllGetClassObject` maps the CLSID to a `HandlerKind` enum (`LockedOverlay`, `UnlockedOverlay`, `ContextMenu`, `OpenCommand`) or returns `CLASS_E_CLASSNOTAVAILABLE`.
+5. It allocates a [`CClassFactory`](dllmain.cpp#L31-L96) with `new (std::nothrow)` (which starts at `m_RefCount = 1` and calls `DllAddRef()`), queries the requested interface (typically `IID_IClassFactory`), releases its own creation reference, and returns the `HRESULT`.
+6. Explorer calls [`CClassFactory::CreateInstance`](dllmain.cpp#L72-L84), which rejects COM aggregation (`pUnkOuter != nullptr` → `CLASS_E_NOAGGREGATION`) and delegates to `CreateOverlayHandler`, `CreateContextMenuHandler`, or `CreateExecuteCommandHandler`.
+7. [`CClassFactory::LockServer`](dllmain.cpp#L86-L91) calls `DllAddRef()` / `DllRelease()` so a host can pin the DLL in memory even without live instances.
+8. [`DllCanUnloadNow`](dllmain.cpp#L109-L112) returns `S_OK` only when `g_DllRefCount == 0`, otherwise `S_FALSE`.
 
 ---
 
-## In-Depth Function Reference — Shared Client (`DriverClient.cpp`)
+## 2. Registry Registration & Explorer Integration
 
-Compiled into **both** `SentryShell.dll` and `SentryGui.exe`. Has zero UI or DirectX dependencies.
+To make Windows Explorer discover all four COM classes, prioritize our icon overlays, attach our right-click menu to drives, and cleanly intercept drive double-clicks (and undo all of it without breaking Windows' previous default drive verb), [`Registration.cpp`](Registration.cpp) handles both installation and clean rollback.
 
-- **`NormalizeDriveColon(LPCWSTR input, WCHAR outColon[3])`**: Accepts `X`, `X:`, `X:\`, or `X:/` (ASCII letters, case-insensitive) and outputs uppercase `X:`.
-- **`NormalizeDriveRoot(LPCWSTR input, WCHAR outRoot[4])`**: Calls `NormalizeDriveColon` and appends `\`, outputting `X:\`.
-- **`IsSystemDrive(LPCWSTR mountPoint)`**: Returns `true` if the normalized drive letter matches `GetSystemWindowsDirectoryW` or `%SystemDrive%` (used to block protecting/locking the OS boot volume).
-- **`BuildVolumeWin32Path(const SENTRYONE_VOLUME_INFO& vol)`**: Returns `\\.\X:` for drive-letter mounts, or `\\?\GLOBALROOT<DeviceName>` (prepending `\Device\` if absent) for unmounted volumes.
-- **`OpenControlDevice(DWORD desiredAccess)`**: Opens `\\.\SentryOneControl` via `CreateFileW` (`OPEN_EXISTING`, `FILE_SHARE_READ | FILE_SHARE_WRITE`).
-- **`QueryVolumes(SENTRYONE_QUERY_RESPONSE& outResp, DWORD* outError)`**: Opens control device with `GENERIC_READ` (retrying `GENERIC_READ | GENERIC_WRITE` on failure), sends `IOCTL_SENTRYONE_QUERY_VOLUMES`, verifies `bytesReturned >= sizeof(outResp)`, clamps `outResp.Count` to `SENTRYONE_MAX_VOLUMES`, closes handle, and returns Win32 error if requested.
-- **`MatchMountPoint(LPCWSTR volMountPoint, LPCWSTR target)`**: Static matcher comparing normalized drive colons if both are drive letters, or case-insensitive string compare (`_wcsicmp`) for folder mount paths.
-- **`FindVolumeByDriveRoot(LPCWSTR driveRoot, SENTRYONE_VOLUME_INFO& outInfo, DWORD* outError)`**: Queries volumes and matches `MountPoint` against `driveRoot`; returns `ERROR_NOT_FOUND` if missing.
-- **`FindVolumeByArg(LPCWSTR arg, SENTRYONE_VOLUME_INFO& outInfo, DWORD* outError)`**: Queries volumes; if `arg` is all ASCII digits, matches `VolumeId` first; otherwise matches `MountPoint` or `DeviceName`.
-- **`SendPassphraseIoctl(DWORD ioctlCode, ULONG volumeId, const char* passphraseUtf8, size_t passphraseLen, DWORD* outError)`**: Static helper used by `ProtectVolume` and `UnlockVolume`.
-  1. Validates `1 <= passphraseLen <= SENTRYONE_MAX_PASSPHRASE_LEN`.
-  2. Opens control device with `GENERIC_READ | GENERIC_WRITE`.
-  3. Calls `VirtualLock` on stack `nonceResp` and `keyReq` and records whether each lock succeeded.
-  4. Issues `IOCTL_SENTRYONE_GET_SESSION_NONCE` and verifies `bytesReturned >= sizeof(nonceResp)` and `nonceResp.SessionId != 0`.
-  5. XOR-masks passphrase with `nonceResp.Nonce` into `keyReq.MaskedPassphrase`, then immediately scrubs `nonceResp`.
-  6. Sends `ioctlCode` (`PROTECT` or `UNLOCK`) over the same handle (matching the kernel's per-handle `CONTROL_HANDLE_CONTEXT`).
-  7. In `Cleanup`, wipes both structs with `SecureZeroMemory`, calls `VirtualUnlock` only for buffers that locked successfully, and closes the handle.
-- **`ProtectVolume` / `UnlockVolume`**: Thin wrappers over `SendPassphraseIoctl`.
-- **`SendSimpleOp(DWORD ioctlCode, ULONG volumeId, DWORD* outError)`**: Sends `SENTRYONE_VOLUME_OP_REQUEST` for `LockVolume` / `UnprotectVolume`.
-- **`LockVolume` / `UnprotectVolume`**: Thin wrappers over `SendSimpleOp`.
-- **`LockAndDismountVolume(const SENTRYONE_VOLUME_INFO& vol, HANDLE* outLockedHandle, DWORD* outError)`**: Opens volume handle via `BuildVolumeWin32Path` (`GENERIC_READ | GENERIC_WRITE`), acquires an exclusive lock (`FSCTL_LOCK_VOLUME`), and calls `FSCTL_DISMOUNT_VOLUME` (unlocking and failing cleanly if either step fails). If `outLockedHandle` is provided, returns the locked handle so the caller holds exclusive access across header/lock transitions; otherwise unlocks and closes immediately.
-- **`DismountVolume(const SENTRYONE_VOLUME_INFO& vol, DWORD* outError)`**: Thin wrapper calling `LockAndDismountVolume(vol, nullptr, outError)`.
-- **`GetVolumeSizeBytes(const SENTRYONE_VOLUME_INFO& vol, ULONGLONG& outBytes, DWORD* outError)`**: Opens volume read-only and sends `IOCTL_DISK_GET_LENGTH_INFO`. (When protected, returns the `-4096` adjusted size reported by `SentryDrv`.)
-- **`GetVolumeLabelAndFs(LPCWSTR mountPoint, std::wstring& outLabel, std::wstring& outFs)`**: Calls `GetVolumeInformationW` on the normalized drive root.
-- **`NotifyShellDriveChanged(LPCWSTR mountPoint)`**: Posts `SHCNE_UPDATEITEM` and `SHCNE_UPDATEDIR` for the drive root (if valid) plus `SHCNE_ASSOCCHANGED` (`SHCNF_FLUSHNOWAIT`) so Explorer refreshes icons and overlays.
-- **`OpenDriveInExplorer(LPCWSTR mountPoint)`**: Launches `explorer.exe "X:\"` via `ShellExecuteW`.
-- **`StateToLabel(SENTRYONE_VOLUME_STATE state)`**: Maps enum values to `"Unprotected"`, `"Protected (Unlocked)"`, `"Protected (Locked)"`, or `"Unknown"`.
-- **`FormatWin32Error(DWORD err)`**: Friendly messages for driver-missing (`ERROR_FILE_NOT_FOUND`/`PATH_NOT_FOUND`), elevation (`ERROR_ACCESS_DENIED`), and bad password (`ERROR_INVALID_PASSWORD`/`ERROR_WRONG_PASSWORD`); falls back to `FormatMessageA`.
+1. [`DllRegisterServer`](Registration.cpp#L76-L150) retrieves the full DLL path with `GetModuleFileNameW(g_hModule, ...)`.
+2. It calls [`RegisterClsid`](Registration.cpp#L31-L55) for all four CLSIDs, writing:
+   - `HKCR\CLSID\{GUID}` = friendly name
+   - `HKCR\CLSID\{GUID}\InprocServer32` = full path to `SentryShell.dll`
+   - `HKCR\CLSID\{GUID}\InprocServer32\ThreadingModel` = `"Apartment"`
+   - `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved\{GUID}` = friendly name
+3. **Icon overlays:** It registers `   SentryOneLocked` and `   SentryOneUnlocked` under `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\ShellIconOverlayIdentifiers\`. The **three leading spaces** are intentional — Windows only loads the first 15 overlay handlers sorted alphabetically, so leading spaces push SentryOne ahead of lower-priority handlers.
+4. **Context menu:** It writes `CLSID_SentryContextMenu` under `HKCR\Drive\shellex\ContextMenuHandlers\SentryOne`.
+5. **Double-click open intercept:** Before overwriting `HKCR\Drive\shell`'s default value with `"SentryOneOpen"`, it reads the existing verb via [`ReadRegString`](Registration.cpp#L17-L29) and backs it up to `HKLM\SOFTWARE\SentryOne\PreviousDriveDefaultVerb` (unless it is already `"SentryOneOpen"`).
+6. It deletes any leftover `ProgrammaticAccessOnly` value on `HKCR\Drive\shell\SentryOneOpen` — Explorer skips `ProgrammaticAccessOnly` verbs on interactive double-click and would fall through to BitLocker (`Drive\shell\encrypt-bde`).
+7. It sets `SentryOneOpen` (`Position = "Top"`, `MultiSelectModel = "Single"`), creates its `command` subkey with an empty default value and `DelegateExecute = CLSID_SentryOpenCommand`, and switches `HKCR\Drive\shell` default value to `"SentryOneOpen"`.
+8. It ensures `HKLM\SOFTWARE\SentryOne\VolumeStates` exists (populated by elevated `SentryGui.exe` so unelevated Explorer can read volume states).
+9. It calls `SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSHNOWAIT, nullptr, nullptr)` so Explorer refreshes its shell associations.
+10. [`DllUnregisterServer`](Registration.cpp#L152-L192) deletes the overlay, context menu, and `SentryOneOpen` keys, restores `PreviousDriveDefaultVerb` (or deletes the default value if none was saved), removes `PreviousDriveDefaultVerb`, unregisters all four CLSIDs and Approved entries via [`UnregisterClsid`](Registration.cpp#L57-L74), and fires `SHChangeNotify`.
 
 ---
 
-## In-Depth Function Reference — Migration UI (`VolumeProgress.cpp`)
+## 3. Unelevated State Cache & Fallback Detection
 
-- **`ProgressDialogGuard`**: RAII wrapper around COM `IProgressDialog` (`CLSID_ProgressDialog`).
-  - Constructor calls `CoInitializeEx(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)`.
-  - `Start`: creates `IProgressDialog`, sets title/initial lines/cancel message, and launches with `PROGDLG_NORMAL | PROGDLG_AUTOTIME | PROGDLG_NOMINIMIZE`.
-  - `Update`: updates lines 1 & 2 (compact-path on line 2) and calls `SetProgress64`.
-  - `Cancelled`: polls `HasUserCancelled()`.
-  - `Close` / Destructor: calls `StopProgressDialog()`, releases the interface, and balances `CoUninitialize()`.
-- **`NormalizeMountRoot(LPCWSTR mountPoint, std::wstring& outRoot)`**: Normalizes both drive-letter mounts (`E:\`) and folder-mounted volumes (`C:\Mount\Vol\`) so staging works for both.
-- **`ToLongPath(const std::wstring& path)`**: Adds the `\\?\` (or `\\?\UNC\`) prefix when `path.size() >= 240` to support paths longer than `MAX_PATH`.
-- **`IsSystemExcludedFolder(LPCWSTR name)`**: Excludes top-level `System Volume Information`, `$RECYCLE.BIN`, `Recovery`, and `Config.Msi` from staging.
-- **`CollectFilesRecursive(...)`**: Walks the mount root depth-first using `FindFirstFileW(ToLongPath(...))`, recording both files (`outFiles`) and directories (`outDirs`, preserving empty directories), skipping `.` / `..`, top-level system folders, and directory reparse points. Empty-directory errors (`ERROR_FILE_NOT_FOUND` / `ERROR_NO_MORE_FILES`) return `true`; **any real error (e.g., `ERROR_ACCESS_DENIED`) aborts cleanly** and reports `outError` so files are never silently skipped.
-- **`EnsureParentDirectories(const std::wstring& filePath)`**: Calls `SHCreateDirectoryExW` for the destination parent directory.
-- **`RemoveDirectoryTree(const std::wstring& dirPath)`**: Recursively clears file attributes (`FILE_ATTRIBUTE_NORMAL`), deletes files, and removes directories for staging cleanup.
-- **`CopyFileWithProgress(...)`**: Copies a single file via `ToLongPath` in **1 MB** chunks, polling `dlg.Cancelled()` on every chunk and updating `bytesDone`. Captures source attributes & timestamps (`GetFileAttributesW` / `GetFileTime`) and restores them on success (`SetFileTime` / `SetFileAttributesW`). Returns `ERROR_WRITE_FAULT` on short writes (`writtenBytes != readBytes`), and clears attributes before deleting partial destination files on failure or cancellation.
-- **`CreateStagingDir(LPCWSTR targetRoot, ULONGLONG requiredBytes, std::wstring& outStagingDir, std::string& outErr)`**: Uses `GetTempPathW`, rejects staging on the same drive letter as `targetRoot`, checks `requiredBytes > MAXULONGLONG - marginBytes` overflow, checks free space via `GetDiskFreeSpaceExW` with a 16 MB margin, and creates `SentryOne_Stage_<pid>_<tick>`.
-- **`NarrowUtf8(const std::wstring& ws)`**: Converts wide strings (backup path) to UTF-8 for status messages.
-- **`RunMigrationWithProgress(HWND hwndParent, const SENTRYONE_VOLUME_INFO& vol, bool isProtect, const char* passphraseUtf8, size_t passphraseLen)`**:
-  1. Blocks protecting the Windows system drive (`SentryClient::IsSystemDrive`).
-  2. Opens `IProgressDialog` and scans files + directories via `NormalizeMountRoot` (progress denominator = `totalBytes * 2` for stage-out + restore-in).
-  3. **Phase 1 (Backup / Stage)**: If files exist, creates a staging folder and copies every file off the volume. Cancel or failure deletes staging and leaves the volume untouched.
-  4. **State Transition**: Calls `LockAndDismountVolume` (aborting cleanly and removing staging if the lock/dismount fails), holds the exclusive handle across `ProtectVolume` or `UnprotectVolume`, dismounts again, unlocks/closes the handle, and notifies Explorer.
-  5. **Phase 2 (Restore)**: Checks `GetFileAttributesW(mountRoot)`. If inaccessible (typically because the 4KB header shift caused Windows to see the volume as RAW) and files were staged, returns `Success = true` with **`BackupPreserved = true`** and step-by-step format/restore instructions showing the staging folder path (if no files existed, returns a clean message prompting format). Otherwise recreates `dirs` (preserving empty folders) and copies all files back; if interrupted or cancelled mid-restore, preserves the backup folder and reports its path. On full success, deletes the staging folder and notifies Explorer.
-- **`ProtectVolumeWithProgress` / `UnprotectVolumeWithProgress`**: Public entry points calling `RunMigrationWithProgress`.
+Explorer normally runs **unelevated**, while `SentryDrv`'s control device requires Administrator privileges — so calling the driver directly on every icon paint or click would both fail and waste syscalls. [`StateCache.cpp`](StateCache.cpp) solves this with a fast reader/writer-locked cache, an `ACCESS_DENIED` latch, a registry mirror, and a live attribute probe for locked volumes.
+
+1. State is stored in `g_DriveStates[26]` (indexed `0..25` for `A..Z`) guarded by an `SRWLOCK` (`g_CacheLock`) so many concurrent read lookups never block each other.
+2. [`RefreshCacheIfNeeded`](StateCache.cpp#L58-L110) checks a TTL under a shared lock (`1000 ms` when the driver is live, `2500 ms` otherwise). If stale or `forceRefresh == true`, it upgrades to an exclusive lock, resets `g_DriveStates` to `Unprotected`, and attempts `SentryClient::QueryVolumes(resp, &err)` only if `g_DriverAccessDenied` is still `false`.
+3. If the driver returns `ERROR_ACCESS_DENIED`, it **latches `g_DriverAccessDenied = true`** so unelevated Explorer stops issuing doomed `CreateFileW` calls forever; on any failure, it falls back to [`LoadRegistryDriveStates`](StateCache.cpp#L36-L56), which reads `REG_DWORD` values `A`..`Z` from `HKLM\SOFTWARE\SentryOne\VolumeStates`.
+4. [`IsDriveRootPath`](StateCache.cpp#L112-L122) accepts only 2- or 3-character paths normalized by `SentryClient::NormalizeDriveRoot` (e.g. `D:` or `D:\`), letting callers reject files/folders immediately.
+5. [`GetCachedDriveState`](StateCache.cpp#L137-L158) (used by icon overlays) checks `IsDriveRootPath` and `SentryClient::IsMountedBlockDrive`, refreshes the cache if expired, and returns `g_DriveStates[idx]`.
+6. [`ResolveDriveStateForAction`](StateCache.cpp#L160-L193) (used when building the right-click menu) forces a refresh. If `!driverLive`, the cached state isn't already `ProtectedLocked`, and the drive isn't the system drive, it runs [`ProbeVolumeAccessDenied`](StateCache.cpp#L124-L135) — calling `GetFileAttributesW(root)` and treating `INVALID_FILE_ATTRIBUTES` + `ERROR_ACCESS_DENIED` as `ProtectedLocked`. That catches locked volumes right after reboot even before `SentryGui.exe` has updated the registry cache.
+7. [`ResolveDriveStateFast`](StateCache.cpp#L195-L243) (used on double-click) avoids full cache rebuilds: once `g_DriverAccessDenied` is latched, it performs a single registry read via [`ReadSingleRegistryDriveState`](StateCache.cpp#L11-L34) with zero driver syscalls, then falls back to `ProbeVolumeAccessDenied` if needed.
 
 ---
 
-## In-Depth Function Reference — Manager & Prompt UI (`SentryGui.cpp`)
+## 4. Drive Icon Overlays
 
-### Utility & Driver Interaction
+To badge protected drives in Explorer with either a locked or unlocked icon without slowing down folder browsing across millions of regular files, [`OverlayHandlers.cpp`](OverlayHandlers.cpp) implements `IShellIconOverlayIdentifier` using a single class (`CSentryOverlayHandler`) parameterized by `m_ForLocked`.
 
-- **`AddLog(const std::string& msg)`**: Appends diagnostic lines to `g_App.DebugLogs` (capped at 200 entries).
-- **`WideToUtf8(const std::wstring& ws)`**: UTF-16 to UTF-8 conversion helper.
-- **`FormatBytes(ULONGLONG bytes)`**: Formats byte counts with `B`–`TB` units (1 decimal place).
-- **`ScrubPasswords()`**: Calls `SecureZeroMemory` on both `g_App.Password` and `g_App.ConfirmPassword`.
-- **`PublishVolumeStatesToRegistry(const std::vector<SENTRYONE_VOLUME_INFO>& vols)`**: Opens `HKLM\SOFTWARE\SentryOne\VolumeStates` with `KEY_WRITE`, updates each active drive letter's `REG_DWORD` value in place, and deletes only drive letters that are no longer mounted (eliminating the previous all-clear overlay flicker).
-- **`RefreshTargetMetadata()`**: Fetches target volume label, filesystem name, and size bytes.
-- **`RefreshVolumes()`**: Calls `QueryVolumes`, updates `g_App.DriverConnected` / `g_App.Volumes`, calls `PublishVolumeStatesToRegistry`, and matches `g_App.TargetArg` directly against the fetched `g_App.Volumes` vector (no redundant second `QueryVolumes` call).
-- **`RegisterShellExtension(bool install)`**: Locates `SentryShell.dll` next to `SentryGui.exe`, invokes elevated `regsvr32.exe` (`/s` or `/u /s`), waits up to 10 seconds, and updates status/logs based on exit code.
-- **`ExecuteLockVolume(const SENTRYONE_VOLUME_INFO& vol)`**: Blocks locking the Windows system drive (`SentryClient::IsSystemDrive`), calls `LockAndDismountVolume` (aborting on failure), holds the locked handle across `SentryClient::LockVolume`, unlocks/closes it, refreshes volumes (updating registry), and notifies Explorer.
-
-### Async Migration
-
-- **`StartProtectMigration(const SENTRYONE_VOLUME_INFO& vol, std::string passphrase)`**: Joins any prior thread, marks `MigrationRunning = true`, and spawns `std::thread` running `SentryProgress::ProtectVolumeWithProgress`. Scrubs `pw` after completion and stores `MigrationResult` under `MigrationMutex`.
-- **`StartUnprotectMigration(const SENTRYONE_VOLUME_INFO& vol)`**: Same pattern for `UnprotectVolumeWithProgress`.
-- **`PollMigrationCompletion()`**: Called each frame from `RenderSentryWindow`. When `MigrationDone` flips true, joins the worker thread, copies `MigrationResult`, updates status colors/logs, calls `RefreshVolumes()`, notifies Explorer, and switches `g_App.Mode` back to `AppMode::Manager` when `res.Success && !res.BackupPreserved`.
-
-### UI Rendering
-
-- **`PushAccentButtonColors` / `PushDangerButtonColors` / `PushSecondaryButtonColors` / `PushInputStyle` / `PopInputStyle`**: Reusable ImGui styling helpers for primary, destructive, secondary buttons and password inputs.
-- **`VolumeDisplayName(const SENTRYONE_VOLUME_INFO& vol)`**: Returns `X:\` if mounted, else `DeviceName`.
-- **`RenderVolumeSubtitle()`**: Displays label (if any), NT device path, and formatted size.
-- **`RenderStatusLine()`**: Displays colored error/success/progress message or default hint.
-- **`SwitchToVolumeMode(AppMode mode, const SENTRYONE_VOLUME_INFO& vol)`**: Scrubs password buffers, switches card mode, resets confirmation & status, and refreshes target metadata.
-- **`RenderManagerCard(float cardWidth, float cardHeight)`**: Lists all attached volumes with color-coded state labels, context-appropriate buttons (**Protect**, **Unlock**, **Lock**, **Unprotect** — disabling **Protect**/**Lock** on the Windows system drive and labeling unprotected system drives `"System"`), **Refresh**, **Install Explorer Extension**, and **Uninstall Extension**.
-- **`RenderActionCard(float cardWidth, float cardHeight)`**: Renders single-volume workflows (`Unlock` with show/hide & Enter-to-submit + optional Explorer open, `Protect` with confirm-password check & >= 4 chars, `Unprotect` with explicit confirmation checkbox, `Lock`).
-- **`RenderSentryWindow()`**: Polls migration completion, renders active card centered on window background, plus toggleable **Debug Log** pane (with **Clear Log** and color-coded `[AUTH]` / `[WARN]` / `[ERR]` lines).
-
-### Entry Point, CLI & Win32/DirectX 11 Boilerplate
-
-- **`ParseCommandLine(PWSTR cmdLine, int& outExitCode)`**: Parses `GetCommandLineW()` via `CommandLineToArgvW` and handles `--install-shell`, `--uninstall-shell`, `--unlock`, `--open-after`, `--protect`, `--unprotect`, `--lock`, and `--open`. Returns `false` when handled headlessly so `wWinMain` exits without creating a window.
-- **`wWinMain`**: Enables DPI awareness, runs `ParseCommandLine`, fetches initial volumes, creates a fixed-size Win32 window with dark DWM title bar colors (`DWMWA_CAPTION_COLOR` / `DWMWA_TEXT_COLOR`), initializes D3D11 + ImGui (`seguisb.ttf` 17px), runs the message/render loop until `WM_QUIT` or `ShouldQuit`, joins any running migration thread, scrubs passwords, and cleans up D3D11/ImGui/window.
-- **`CreateDeviceD3D` / `CleanupDeviceD3D` / `CreateRenderTarget` / `CleanupRenderTarget`**: Standard DirectX 11 swap-chain and render-target lifecycle helpers.
-- **`WndProc`**: Forwards input to `ImGui_ImplWin32_WndProcHandler`, records pending swap-chain resize dimensions on `WM_SIZE`, suppresses Alt menu beep (`SC_KEYMENU`), intercepts `WM_CLOSE` while `MigrationRunning` is true with a warning `MessageBoxW` instead of hanging on `join()`, and posts quit on `WM_DESTROY`.
+1. Explorer registers and instantiates two instances: `forLocked = true` (`CLSID_SentryLockedOverlay`) and `forLocked = false` (`CLSID_SentryUnlockedOverlay`), created via [`CreateOverlayHandler`](OverlayHandlers.cpp#L92-L103).
+2. At startup, Explorer calls [`GetOverlayInfo`](OverlayHandlers.cpp#L65-L78), which returns the full path to `SentryShell.dll`, sets `*pdwFlags = ISIOI_ICONFILE | ISIOI_ICONINDEX`, and sets `*pIndex` to a **negative** resource ID (`-IDI_SENTRY_LOCKED` or `-IDI_SENTRY_UNLOCKED`). A negative index tells Explorer to look up the icon by resource ID rather than positional icon index.
+3. Explorer calls [`GetPriority`](OverlayHandlers.cpp#L80-L85), which returns `0` (highest priority in Windows' `0..100` range).
+4. Whenever Explorer renders an item, it calls [`IsMemberOf`](OverlayHandlers.cpp#L45-L63). The very first check calls `IsDriveRootPath(pwszPath, root)` so every regular file, folder, and virtual item is rejected immediately with `S_FALSE`.
+5. For drive roots, it calls `GetCachedDriveState(root, state)` and returns `S_OK` when `m_ForLocked` matches `SentryOneStateProtectedLocked` or `!m_ForLocked` matches `SentryOneStateProtectedUnlocked`; otherwise it returns `S_FALSE`.
 
 ---
 
-## Build, Registration & Usage
+## 5. Right-Click Context Menu
 
-1. Build `SentryGui` and `SentryShell` in `x64` (`Debug` or `Release`) from `SentryOne/SentryOne.slnx`. Both output into `SentryOne/x64/<Config>/` so `SentryGui.exe` and `SentryShell.dll` sit side by side (required by both `RegisterShellExtension` and `LaunchSentryGui`). `SentryGui.vcxproj` embeds `<UACExecutionLevel>RequireAdministrator</UACExecutionLevel>` so direct launches elevate cleanly.
-2. Register the shell extension via **Install Explorer Extension** in `SentryGui.exe`, or from an elevated prompt:
+To show state-aware SentryOne commands when right-clicking a single non-system drive (and display a crisp transparent app icon alongside them) without loading ImGui/D3D inside Explorer, [`ContextMenu.cpp`](ContextMenu.cpp) implements `IShellExtInit` (to inspect what was clicked) and `IContextMenu` (to populate, describe, and execute menu items).
+
+1. Explorer calls [`Initialize`](ContextMenu.cpp#L70-L136) with an `IDataObject*` representing the selection.
+2. It first asks for `CF_HDROP` via `pdtobj->GetData` and checks `DragQueryFileW` for **exactly 1** item.
+3. If `CF_HDROP` is unavailable (common in certain Explorer views), it falls back to `SHCreateShellItemArrayFromDataObject`, verifies `GetCount() == 1`, and reads the path using `SIGDN_FILESYSPATH` (or `SIGDN_DESKTOPABSOLUTEPARSING` as fallback), freeing with `CoTaskMemFree`.
+4. It succeeds (`S_OK`) only if the single path is a drive root, is not the system drive (`!SentryClient::IsSystemDrive`), and `ResolveDriveStateForAction` succeeds; otherwise it returns `E_FAIL` so Explorer hides the extension.
+5. Explorer then calls [`QueryContextMenu`](ContextMenu.cpp#L138-L190). It returns `0` added items if `!m_HasDrive`, if `CMF_DEFAULTONLY` is set (double-click default probing), or if Explorer's command-ID range (`idCmdFirst..idCmdLast`) cannot fit the needed items (`2` for unlocked, `1` otherwise).
+6. Between two separators, it inserts state-specific items and records their offsets in `m_CmdMap`:
+   - **Locked:** `"Unlock Drive with SentryOne..."` (`CmdUnlock`)
+   - **Unlocked:** `"Lock Drive (SentryOne)"` (`CmdLock`) and `"Turn Off SentryOne Protection..."` (`CmdUnprotect`)
+   - **Unprotected:** `"Protect Drive with SentryOne..."` (`CmdProtect`)
+7. [`EnsureMenuBitmap`](ContextMenu.cpp#L256-L319) lazily renders `IDI_SENTRY_APP` into a 32-bit top-down DIB (`CreateDIBSection` + `DrawIconEx`) and **premultiplies RGB by alpha** because Windows `MIIM_BITMAP` menu items expect premultiplied BGRA pixels. The bitmap is freed in `~CSentryContextMenu`.
+8. `QueryContextMenu` returns `MAKE_HRESULT(SEVERITY_SUCCESS, 0, (USHORT)nextOffset)` — telling Explorer how many command ID offsets it reserved.
+9. When the user hovers over an item, [`GetCommandString`](ContextMenu.cpp#L234-L254) provides Unicode help text for `GCS_HELPTEXTW`.
+10. When the user clicks an item, [`InvokeCommand`](ContextMenu.cpp#L192-L232) validates that `pici->lpVerb` is an integer offset (not a string verb), maps it through `m_CmdMap`, formats `--protect`, `--unlock`, `--lock`, or `--unprotect` with the drive root, and calls `LaunchSentryGui(args, true)`.
+
+---
+
+## 6. Double-Click Open Intercept (`DelegateExecute`)
+
+When a user double-clicks a locked drive in Explorer, it should prompt to unlock via `SentryGui.exe` (and open the drive automatically afterward) instead of showing a raw "Access Denied" error — while unlocked or system drives should open seamlessly inside the *same* Explorer window (or a new one on `Ctrl`+click). [`ExecuteCommand.cpp`](ExecuteCommand.cpp) achieves this using the modern `DelegateExecute` COM pipeline.
+
+1. [`CSentryExecuteCommand`](ExecuteCommand.cpp#L6-L219) implements four interfaces so Explorer can fully wire it up:
+   - `IInitializeCommand` — accepts verb initialization (returns `S_OK`).
+   - `IObjectWithSite` — stores Explorer's site pointer (`m_Site`) so we can navigate the active browser window in place.
+   - `IObjectWithSelection` — stores the clicked `IShellItemArray*` (`m_Selection`).
+   - `IExecuteCommand` — stores `m_KeyState` (to detect `MK_CONTROL`) and executes the open action.
+2. When [`Execute`](ExecuteCommand.cpp#L123-L176) runs, it iterates through `m_Selection`, reads each item's path via `SIGDN_FILESYSPATH` (falling back to `SIGDN_DESKTOPABSOLUTEPARSING`), and frees the string with `CoTaskMemFree`.
+3. Non-drive items are passed straight to `ShellExecuteW(nullptr, L"open", path, ...)`.
+4. System drives bypass SentryOne lookup and open directly via `OpenDriveInPlaceOrFallback`.
+5. Other drives call [`ResolveDriveStateFast`](StateCache.cpp#L195-L243): if `SentryOneStateProtectedLocked`, it runs `LaunchSentryGui(L"--unlock X:\ --open-after", true)`; otherwise it calls `OpenDriveInPlaceOrFallback`.
+6. [`BrowseInCurrentExplorerWindow`](ExecuteCommand.cpp#L179-L209) queries `IServiceProvider` from `m_Site`, calls `QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&pBrowser))`, converts the `IShellItem` to a `PIDLIST_ABSOLUTE` via `SHGetIDListFromObject`, and calls `pBrowser->BrowseObject(pidl, flags)` using `SBSP_NEWBROWSER` when `MK_CONTROL` is held or `SBSP_SAMEBROWSER` otherwise.
+7. If no site/browser is available (e.g. launched from outside an Explorer folder view), [`OpenDriveNormally`](StateCache.cpp#L271-L279) falls back to `ShellExecuteW(nullptr, L"open", L"explorer.exe", L"\"X:\"", ...)`.
+
+---
+
+## 7. Out-of-Process Launching & Build/Registration
+
+Keeping UI and kernel control completely outside `explorer.exe` prevents crashes, UAC mismatch errors, and Direct3D/ImGui bloat in the shell, while standard `regsvr32` handles installing and removing the extension.
+
+1. [`LaunchSentryGui`](StateCache.cpp#L245-L269) locates `SentryShell.dll` via `GetModuleFileNameW(g_hModule, ...)`, strips the filename, appends `SentryGui.exe` from the **same directory**, and calls `ShellExecuteExW` with `lpVerb = elevate ? L"runas" : L"open"` and the formatted CLI flags.
+2. Build [SentryShell.vcxproj](SentryShell.vcxproj) (`Debug|x64` or `Release|x64`, C++20, Unicode, `DynamicLibrary`); it also compiles `..\DriverClient.cpp` and embeds icons/version info from [SentryShell.rc](SentryShell.rc).
+3. Keep `SentryShell.dll` in the same folder as `SentryGui.exe`, then register or unregister from an **elevated** prompt:
    ```cmd
-   regsvr32 SentryShell.dll
+   :: Register shell extension
+   regsvr32.exe SentryShell.dll
+
+   :: Unregister and restore previous Drive default verb
+   regsvr32.exe /u SentryShell.dll
    ```
-   To uninstall (and restore the previous `Drive\shell` default verb):
-   ```cmd
-   regsvr32 /u SentryShell.dll
-   ```
-3. Run `SentryGui.exe` elevated once after boot/driver load so `HKLM\SOFTWARE\SentryOne\VolumeStates` mirrors current volume states for unelevated Explorer. Restart `explorer.exe` if padlock overlays do not appear immediately.
+4. If overlays or verb changes do not appear immediately in already-open Explorer windows, restart `explorer.exe`.
 
 ---
 
-## Known Limitations & Design Notes
+## Known Limitations & Design Trade-offs
 
-The earlier code-review bugs (trailing-backslash `CommandLineToArgvW` escaping, `HIWORD` on x64, `CMINVOKECOMMANDINFOEX` Unicode check, `SetSelection` self-assignment, mandatory `FSCTL_LOCK_VOLUME` + `FSCTL_DISMOUNT_VOLUME`, system-drive protection, `FindFirstFileW` error handling, folder-mount staging, `QueryVolumes`/`GET_SESSION_NONCE` bounds checks, `VirtualLock` error tracking, `Registration.cpp` return values / `ProgrammaticAccessOnly` / backup cleanup, `idCmdLast` check, single-handle registry read, `GetModuleFileNameW` truncation, stray `WIN32` x64 define, `RequireAdministrator` manifest, post-migration mode reset, `WM_CLOSE` guard, flicker-free registry publish, redundant `QueryVolumes` removal, `\\?\` long paths, attributes/timestamps/empty-directory preservation, staging overflow check, and `WriteFile` short-write error) have been fixed on `master` (`fix/critical-bugs` and `fix/gui-and-shell`).
+These constraints are directly visible in the current `SentryShell` implementation:
 
-Remaining design limitations / future work:
-
-1. **New Explorer window on drive open**: `OpenDriveNormally` launches `explorer.exe "X:\"` rather than navigating inside the current Explorer window.
-2. **Broken drive open if `SentryShell.dll` is moved/deleted**: Because `Drive\shell` delegates default Open to `CLSID_SentryOpenCommand`, unregister (`regsvr32 /u SentryShell.dll`) before relocating or deleting the DLL.
-3. **Windows 15-overlay cap**: Other sync tools (OneDrive, Dropbox, TortoiseGit) may still compete for Explorer's 15 global icon overlay slots despite the leading-space key priority.
-4. **4KB offset shift UX**: Protecting or unprotecting a populated drive still shifts raw volume offsets by 4096 bytes and may require formatting in Windows before restoring from the preserved staging folder.
-5. **Not yet compile/runtime verified in this environment**: Build `SentryGui` and `SentryShell` in Visual Studio (`x64`) and verify shell registration, overlays, context menus, double-click unlock, and migration end-to-end.
+- **Windows 15-overlay slot limit:** Explorer enforces a global limit of 15 icon overlay handlers sorted alphabetically; `SentryShell` uses 3 leading spaces (`"   SentryOneLocked"` / `"   SentryOneUnlocked"`) to stay near the front, though another extension with more leading spaces could still bump them out.
+- **Registry cache staleness when unelevated:** Because unelevated Explorer latches `g_DriverAccessDenied = true`, unlocked/unprotected state changes rely on `HKLM\SOFTWARE\SentryOne\VolumeStates` being updated by elevated `SentryGui.exe`; locked drives are still caught via the `GetFileAttributesW` `ACCESS_DENIED` fallback.
+- **x64 build configurations only:** [SentryShell.vcxproj](SentryShell.vcxproj) defines `Debug|x64` and `Release|x64` (no `ARM64` target yet).
+- **Classic `IContextMenu` & `Drive\shell` integration:** Uses classic COM shell extension hooks (no Windows 11 sparse-package `IExplorerCommand` modern menu package).
+- **Same-directory `SentryGui.exe` assumption:** [`LaunchSentryGui`](StateCache.cpp#L245-L269) expects `SentryGui.exe` to sit directly next to `SentryShell.dll`.
+- **Single-drive context menu:** [`Initialize`](ContextMenu.cpp#L70-L136) intentionally shows context menu items only when exactly one non-system drive root is selected.
+- **Resource icon coupling:** [SentryShell.rc](SentryShell.rc) references `..\sn.ico` for `IDI_SENTRY_APP` (103), so building expects that parent icon file to exist.

@@ -1,177 +1,108 @@
-# SentryOne
+<!-- Icon Placeholder: replace src with your icon/logo path (e.g. SentryGui/sn.ico or a PNG) -->
+<p align="center">
+  <img src="path/to/sentryone-icon.png" alt="SentryOne Icon" width="96" height="96" />
+</p>
 
-Volume-level disk encryption utility for Windows using a raw WDM upper volume filter driver, kernel-mode **AES-256-XTS** encryption (CNG / BCrypt), and direct Windows Explorer integration — with **no custom background service**.
+<h1 align="center">SentryOne</h1>
 
----
-
-## Project Structure
-
-```text
-SentryOne/
-├── SentryOne.slnx                 # Visual Studio solution (SentryDrv, SentryGui, SentryShell)
-├── shared.h                       # Kernel/user-mode shared IOCTLs, structs, and constants
-├── ReadMe.md
-├── SentryDrv/                     # Kernel-mode WDM Volume Filter Driver (SentryDrv.sys)
-│   ├── driver.cpp                 # DriverEntry/DriverUnload, Control Device (\Device\SentryOneControl)
-│   ├── Driver.h                   # Device extensions, 4KB disk header, ref-counted crypto key struct
-│   ├── Pnp.h / Pnp.cpp            # AddDevice, IRP_MN_START_DEVICE, IRP_MN_REMOVE_DEVICE
-│   ├── IoCtl.cpp / Ioctl.h        # Control IOCTLs, IOCTL_VOLUME_ONLINE, length adjustment
-│   ├── DiskIO.h / DiskIO.cpp      # IRP_MJ_READ / IRP_MJ_WRITE encryption, header write, shadow MDLs
-│   ├── Crypto.h / Crypto.cpp      # Kernel CNG: XTS-AES-256, PBKDF2-HMAC-SHA256, BCryptGenRandom
-│   ├── Helper.h / Helper.cpp      # Safe FindVolumeById, header probe, IoVolumeDeviceToDosName
-│   ├── SentryDrv.inf              # Volume class UpperFilters installation INF
-│   └── SentryDrv.vcxproj
-└── SentryGui/                     # User-mode UI & Explorer Shell Extension
-    ├── SentryGui.cpp              # Out-of-process ImGui + DirectX 11 app (Manager + CLI modes)
-    ├── DriverClient.h/.cpp        # Shared Win32 IOCTL client (used by both SentryGui & SentryShell)
-    ├── VolumeProgress.h/.cpp      # Native Explorer progress UI (IProgressDialog) for Protect/Unprotect
-    ├── SentryGui.vcxproj
-    ├── ImGui/                     # Dear ImGui (submodule)
-    └── SentryShell/               # In-process COM Shell Extension DLL (SentryShell.dll)
-        ├── dllmain.cpp            # DllMain, IClassFactory, DllGetClassObject, DllCanUnloadNow
-        ├── SentryShell.h          # CLSIDs, resource IDs, shared helpers
-        ├── OverlayHandlers.cpp    # IShellIconOverlayIdentifier (Locked / Unlocked padlocks)
-        ├── ContextMenu.cpp        # IContextMenu + IShellExtInit (right-click Drive menu)
-        ├── ExecuteCommand.cpp     # IExecuteCommand (intercepts drive double-click / Open)
-        ├── StateCache.cpp         # SRWLOCK TTL cache + HKLM fallback + out-of-process launcher
-        ├── Registration.cpp       # DllRegisterServer / DllUnregisterServer (regsvr32)
-        ├── SentryShell.def        # COM exports
-        ├── SentryShell.rc         # Embedded padlock icons & version info
-        ├── SentryShell.vcxproj
-        └── res/
-            ├── locked.ico         # Amber closed padlock overlay (16/32/48/256px)
-            └── unlocked.ico       # Emerald open padlock overlay (16/32/48/256px)
-```
+<p align="center">
+  A small learning project exploring Windows kernel-mode volume encryption (WDM), CNG cryptography, and Explorer COM shell extensions.
+</p>
 
 ---
 
-## How It Works
+## What Is SentryOne?
 
-### Architecture
+SentryOne is a hobby project built to understand how transparent, volume-level disk encryption actually works under the hood on Windows. It pairs a WDM Volume class upper filter driver (`SentryDrv.sys`) using **AES-256-XTS** with a lightweight user-mode UI (`SentryGui.exe`) and a Windows Explorer COM extension (`SentryShell.dll`) — without a custom background service.
 
-`SentryShell.dll` runs inside `explorer.exe` with **zero DirectX 11 or ImGui dependencies** so UI or GPU issues can never crash Explorer. All privileged operations and UI run out-of-process in an elevated `SentryGui.exe` talking directly to `\\.\SentryOneControl`:
+### How It Compares to BitLocker & Similar Tools
+
+To be completely honest, **I am not trying to reinvent the wheel here.** Mature tools like **BitLocker**, **VeraCrypt**, and similar disk encryption software are far more secure, thoroughly audited, battle-tested, and feature-complete (TPM integration, pre-boot OS encryption, crash resilience, hardware signing, enterprise recovery, and more). SentryOne is simply a stripped-down, readable experiment to learn how those pieces interact inside Windows — **never a replacement for them.**
+
+---
+
+## Driver Stack & User-Mode Relationship
+
+`SentryDrv.sys` sits directly between the Windows filesystem drivers and the volume manager (`volmgr.sys`), intercepting reads and writes transparently while `SentryGui.exe` and `SentryShell.dll` handle user interaction in user mode:
 
 ```mermaid
-flowchart LR
-    E["explorer.exe"] --> S["SentryShell.dll\n(COM Overlays, Menu, Open)"]
-    S -- "elevated runas" --> G["SentryGui.exe\n(ImGui + DX11 + IProgressDialog)"]
-    G -- "IOCTLs (Admin/SYSTEM)" --> C["\\Device\\SentryOneControl"]
-    G -- "write drive states" --> R["HKLM\\SOFTWARE\\SentryOne\\VolumeStates"]
-    S -. "read fallback (unelevated)" .-> R
-    S -. "direct query (if elevated)" .-> C
-    C --> D["SentryDrv.sys\n(WDM Upper Volume Filter)"]
-    D --> K["Kernel CNG\n(XTS-AES-256 + PBKDF2-SHA256)"]
-    D --> V["Lower Volume Driver\n(volmgr)"]
+flowchart TB
+    subgraph UM ["User Mode"]
+        EXP["explorer.exe"] --> SHELL["SentryShell.dll\n(COM Overlays, Menu, Double-Click)"]
+        SHELL -- "elevated runas" --> GUI["SentryGui.exe\n(ImGui + DX11 UI)"]
+    end
+
+    subgraph KM ["Kernel Mode (Storage Stack)"]
+        FS["Filesystem Driver\n(NTFS / FAT32 / exFAT)"]
+        DRV["SentryDrv.sys\n(Volume Class Upper Filter)"]
+        CDO["Control Device\n(\\Device\\SentryOneControl)"]
+        VOL["Lower Volume Driver\n(volmgr.sys)"]
+        DISK["Physical Disk / Storage Stack"]
+    end
+
+    GUI -- "IOCTLs (Admin / SYSTEM)" --> CDO
+    CDO --> DRV
+    FS -- "IRP_MJ_READ / WRITE / PnP" --> DRV
+    DRV -- "Encrypted I/O & clamped size" --> VOL
+    VOL --> DISK
 ```
-
-### 1. Kernel Volume Filter Driver (`SentryDrv.sys`)
-
-- Attaches as a `Volume` class upper filter (`AddDevice`) and creates a secured control device (`\Device\SentryOneControl`, `SDDL_DEVOBJ_SYS_ALL_ADM_ALL`).
-- Tracks each volume with an `IO_REMOVE_LOCK`, `KSPIN_LOCK` state lock, and `TransitionInProgress` guard to prevent races during concurrent I/O, state transitions, and PnP removal.
-- Resolves live DOS mount points (`C:`, `D:`, or folder mount paths) on demand at `PASSIVE_LEVEL` in `IOCTL_SENTRYONE_QUERY_VOLUMES` via `IoVolumeDeviceToDosName`.
-
-#### Volume State Machine
-
-```mermaid
-stateDiagram-v2
-    [*] --> Unprotected
-    Unprotected --> ProtectedUnlocked : PROTECT_VOLUME
-    ProtectedUnlocked --> ProtectedLocked : LOCK_VOLUME
-    ProtectedLocked --> ProtectedUnlocked : UNLOCK_VOLUME
-    ProtectedUnlocked --> Unprotected : UNPROTECT_VOLUME
-```
-
-- **Unprotected**: Read/write IRPs pass straight through.
-- **ProtectedUnlocked**: All read/write offsets are shifted by `+4096` bytes (past the header). Writes copy into a non-paged shadow MDL and encrypt with AES-256-XTS before passing down; reads decrypt in-place in the completion routine.
-- **ProtectedLocked**: Key context is detached and destroyed; read/write IRPs are rejected with `STATUS_ACCESS_DENIED`.
-
-### 2. Encryption & Key Derivation
-
-- **Cipher**: Kernel-mode CNG `BCRYPT_XTS_AES_ALGORITHM` with `BCRYPT_PROV_DISPATCH` so encryption/decryption runs safely up to `DISPATCH_LEVEL`.
-- **Sector framing**: 512-byte data units (`BCRYPT_MESSAGE_BLOCK_LENGTH = 512`), encrypted/decrypted sector-by-sector with an 8-byte logical sector index tweak (`ByteOffset / 512`).
-- **Key derivation**: User-mode never derives the disk key. `SentryDrv` derives a **64-byte XTS-AES-256 key** + **32-byte key verifier** from the user's passphrase string using `BCryptDeriveKeyPBKDF2` (HMAC-SHA256, `100,000` iterations, 32-byte per-volume random salt from `BCryptGenRandom`).
-- **Key verification**: On unlock, the candidate verifier is compared against the header verifier in constant time (`ConstantTimeEqual`).
-- **Key lifetime**: Active `BCRYPT_KEY_HANDLE` contexts are reference-counted; if the last reference drops above `PASSIVE_LEVEL`, destruction (`BCryptDestroyKey` + memory scrub) is deferred to a `PIO_WORKITEM`.
-
-#### On-Disk Header (Physical Offset `0`, `4096` bytes)
-
-| Field | Size | Description |
-| --- | --- | --- |
-| `Magic` | 8 B | `"SENTRY01"` (`0x31305952544E4553`) |
-| `Version` | 4 B | Header format version (`2`) |
-| `KdfIterations` | 4 B | PBKDF2-HMAC-SHA256 iteration count |
-| `Salt` | 32 B | Per-volume random salt |
-| `KeyVerifier` | 32 B | Derived verification tag (bytes 64..95) |
-| `Reserved` | 4016 B | Zero-filled padding to 4KB |
-
-Because the header occupies the first 4KB, `IOCTL_DISK_GET_LENGTH_INFO`, `IOCTL_DISK_GET_PARTITION_INFO`, and `IOCTL_DISK_GET_PARTITION_INFO_EX` subtract `4096` bytes when a volume is protected.
-
-### 3. Secure Passphrase Transport
-
-1. `SentryGui` pins local request/nonce structs in RAM with `VirtualLock`.
-2. Calls `IOCTL_SENTRYONE_GET_SESSION_NONCE` to fetch a one-time `256`-byte random nonce and `SessionId`.
-3. XOR-masks the UTF-8 passphrase with the nonce and sends `SENTRYONE_KEY_REQUEST` over `METHOD_BUFFERED` (`FILE_WRITE_ACCESS`).
-4. Both kernel and user mode immediately consume/invalidate the nonce and scrub all sensitive buffers with `RtlSecureZeroMemory` / `SecureZeroMemory`.
-
-### 4. Windows Explorer Integration (`SentryShell.dll`)
-
-- **Icon overlays** (`IShellIconOverlayIdentifier`): Shows `locked.ico` on locked drives, `unlocked.ico` on unlocked drives, and no overlay on unprotected drives. Non-root paths are rejected immediately to keep Explorer fast.
-- **Context menu** (`IContextMenu` + `IShellExtInit`): Adds state-appropriate entries when right-clicking a drive (**Protect Drive with SentryOne...**, **Unlock Drive with SentryOne...**, **Lock Drive (SentryOne)**, **Turn Off SentryOne Protection...**).
-- **Double-click / Open intercept** (`IExecuteCommand`): Overrides the `Drive\shell` default verb (backing up the previous value for clean uninstall). Double-clicking a locked drive opens `SentryGui.exe --unlock "X:\" --open-after`; unlocked/unprotected drives open normally via `explorer.exe "X:\"`.
-- **Unelevated state fallback**: Because `explorer.exe` runs unelevated while `\\.\SentryOneControl` requires Admin privileges, `SentryShell.dll` queries the driver directly when permitted and otherwise reads `HKLM\SOFTWARE\SentryOne\VolumeStates` (updated by elevated `SentryGui.exe`).
-
-### 5. Protect / Unprotect Migration (`VolumeProgress.cpp`)
-
-- Uses Windows Shell's native **`IProgressDialog`** (the standard Explorer file-transfer dialog with progress bar, filename, ETA, and Cancel button).
-- **Protect**: Scans existing files (skipping `System Volume Information` and `$RECYCLE.BIN`), checks staging space on another drive, copies files to a staging folder, dismounts and calls `PROTECT_VOLUME`, then writes files back through `SentryDrv` (transparently encrypted). Cancelling during staging leaves the original volume untouched.
-- **Unprotect**: Requires explicit confirmation in `SentryGui`, stages decrypted files off the protected volume, calls `UNPROTECT_VOLUME`, and restores plaintext files.
 
 ---
 
-## Build & Setup
+## Disclaimer
+
+> **This project cannot be used for real data or production environments. It is strictly for learning purposes.**
+>
+> Modern 64-bit Windows enforces kernel-mode driver signature verification, so `SentryDrv.sys` will not load normally without a valid commercial/Microsoft-signed certificate (it requires test-signing mode inside a disposable VM). In addition, it has not been audited for security or power-loss recovery — do **not** run it on drives containing data you care about.
+
+---
+
+## Build Instructions
+
+### Toolchain & Versions
+
+| Component | Version / Configuration |
+| --- | --- |
+| **Visual Studio** | Project format `VCProjectVersion 18.0` (MSVC toolset `v145`, C++20) |
+| **Windows SDK** | `10.0.26100.0` / `10.0.28000.0` (`WindowsTargetPlatformVersion = 10.0`) |
+| **Windows Driver Kit (WDK)** | `10.0.28000.0` (`WindowsKernelModeDriver10.0`, `DriverType = WDM`, `TargetVersion = Windows10`) |
+| **Platforms** | `x64` (`Debug` / `Release`); `SentryDrv` also defines `ARM64` |
 
 ### Building
 
-Open `SentryOne/SentryOne.slnx` in Visual Studio (with WDK installed for `SentryDrv`), or build via MSBuild (`x64`, `Debug` or `Release`):
+1. Open [`SentryOne.slnx`](SentryOne.slnx) in Visual Studio with the matching Windows SDK and WDK installed.
+2. Select `x64` (`Debug` or `Release`) and build the solution:
+   - `SentryDrv/SentryDrv.vcxproj` → `SentryDrv.sys` (links `wdmsec.lib`, `cng.lib`)
+   - `SentryGui/SentryGui.vcxproj` → `SentryGui.exe` (`RequireAdministrator`)
+   - `SentryGui/SentryShell/SentryShell.vcxproj` → `SentryShell.dll`
+3. *(Optional, disposable test VM with test-signing enabled only)* Install the driver and register the shell extension from an elevated prompt, then reboot:
+   ```cmd
+   rundll32.exe setupapi.dll,InstallHinfSection DefaultInstall.NTamd64 132 SentryDrv.inf
+   regsvr32.exe SentryShell.dll
+   ```
 
-- `SentryDrv/SentryDrv.vcxproj` → `SentryDrv.sys` (links `wdmsec.lib` and `cng.lib`)
-- `SentryGui/SentryGui.vcxproj` → `SentryOne/x64/<Config>/SentryGui.exe`
-- `SentryGui/SentryShell/SentryShell.vcxproj` → `SentryOne/x64/<Config>/SentryShell.dll`
-
-### Registering the Explorer Extension
-
-Keep `SentryGui.exe` and `SentryShell.dll` in the same folder, then either click **Install Explorer Extension** in `SentryGui.exe` or run as Administrator:
-
-```cmd
-regsvr32 SentryShell.dll
-```
-
-To unregister (and restore the previous `Drive\shell` default verb):
-
-```cmd
-regsvr32 /u SentryShell.dll
-```
-
-Restart `explorer.exe` if overlay icons do not refresh immediately.
-
-### `SentryGui.exe` CLI Modes
-
-| Command | Action |
-| --- | --- |
-| `SentryGui.exe` | Open the Volume Manager UI |
-| `SentryGui.exe --unlock <Drive\|Id> [--open-after]` | Prompt to unlock volume (optionally opens it in Explorer) |
-| `SentryGui.exe --protect <Drive\|Id>` | Open Protect Drive UI and run `IProgressDialog` migration |
-| `SentryGui.exe --lock <Drive\|Id>` | Dismount and lock volume immediately |
-| `SentryGui.exe --unprotect <Drive\|Id>` | Open Unprotect confirmation UI and run `IProgressDialog` migration |
-| `SentryGui.exe --open <Drive>` | Prompt to unlock if locked; otherwise open drive normally |
-| `SentryGui.exe --install-shell` | Register `SentryShell.dll` |
-| `SentryGui.exe --uninstall-shell` | Unregister `SentryShell.dll` |
+*(See [`SentryDrv/ReadMe.md`](SentryDrv/ReadMe.md) and [`SentryGui/SentryShell/ReadMe.md`](SentryGui/SentryShell/ReadMe.md) for uninstall/unregister commands.)*
 
 ---
 
-## Notes & Limitations
+## UI Screenshots
 
-- **Overlay icon slots**: Windows limits Explorer to 15 active shell icon overlay handlers. `SentryShell.dll` prioritizes its keys with leading spaces, though other sync tools (OneDrive, Dropbox, TortoiseGit) may still compete if all slots are occupied.
-- **4KB header offset shift**: Enabling or removing protection shifts raw volume offsets by 4096 bytes. If Windows reports the filesystem needs formatting right after changing header state, `VolumeProgress` preserves the staged backup folder and displays its path instead of deleting it.
-- **Initial state visibility**: Run `SentryGui.exe` once after boot/driver load (or invoke a drive action) so `HKLM\SOFTWARE\SentryOne\VolumeStates` reflects current volume states inside unelevated Explorer.
-- **Architecture**: `x64` builds are verified; `ARM64` is configured in `SentryDrv.vcxproj` (`cng.lib` linked) but not yet built or tested.
+---
+
+## Detailed Guides & Modules
+
+If you are also exploring Windows kernel drivers or COM shell extensions, this repository includes detailed step-by-step guides inside the two core modules:
+
+- **[`SentryDrv/ReadMe.md`](SentryDrv/ReadMe.md)** — Covers the WDM Volume upper filter driver (`SentryDrv.sys`): dual Control/Filter device roles, PnP lifecycle & `IO_REMOVE_LOCK`, kernel-mode CNG (`AES-256-XTS` + `PBKDF2-HMAC-SHA256`), dual 4 KB tail headers with v4 VMK key slots (passphrase + recovery key + instant passphrase reset), shadow MDLs, sparse in-place transformation, and session nonce masking.
+- **[`SentryGui/SentryShell/ReadMe.md`](SentryGui/SentryShell/ReadMe.md)** — Includes a concise COM & Shell Extension recap alongside the full `SentryShell.dll` walkthrough: `IClassFactory` & exports, Registry registration (overlay priority, `DelegateExecute`, BitLocker verb quirk), unelevated state caching with `ACCESS_DENIED` fallback, locked/unlocked icon overlays, right-click context menus, and out-of-process `SentryGui.exe` launching.
+- **`SentryGui/`** *(user-mode app)* — Out-of-process ImGui + DirectX 11 interface (`SentryGui.cpp`), shared IOCTL client (`DriverClient`), and in-place volume transformation progress helper (`VolumeProgress`).
+- **[`shared.h`](shared.h)** — Shared IOCTL codes, structs, and constants used across kernel and user mode.
+
+---
+
+## Contact
+
+Questions, feedback, or suggestions are always welcome — feel free to reach out:
+
+- **GitHub:** [JxD8y/SentryOne](https://github.com/JxD8y/SentryOne)
+- **Email:** jxvzd@proton.me
