@@ -920,19 +920,19 @@ namespace SentryProgress
             std::wstring line2;
             if (isProtect && encryptAllNonZero)
             {
-                line1 = L"Encrypting all non-zero data with AES-256-XTS";
+                line1 = L"Encrypting all non-zero data";
                 line2 = FormatBytesW(processedBytes) + L" of " + FormatBytesW(totalBytes) +
                         L" scanned  (" + FormatBytesW(writtenBytes) + L" encrypted)";
             }
             else if (isProtect)
             {
-                line1 = L"Encrypting used data with AES-256-XTS";
+                line1 = L"Encrypting used data";
                 line2 = FormatBytesW(processedBytes) + L" of " + FormatBytesW(totalBytes) +
                         (usedBitmap ? L"  (empty areas skipped)" : L"  (zero sectors left untouched)");
             }
             else
             {
-                line1 = L"Decrypting used data with AES-256-XTS";
+                line1 = L"Decrypting used data";
                 line2 = FormatBytesW(processedBytes) + L" of " + FormatBytesW(totalBytes) +
                         (usedBitmap ? L"  (empty areas skipped)" : L"  (zero sectors left untouched)");
             }
@@ -992,7 +992,7 @@ namespace SentryProgress
         SentryClient::NotifyShellDriveChanged(vol.MountPoint);
 
         std::wstring doneLine1 = isProtect
-            ? (driveDisplay + L" is now protected with AES-256-XTS.")
+            ? (driveDisplay + L" is now protected.")
             : (L"Protection removed from " + driveDisplay + L".");
         std::wstring doneLine2 = FormatBytesW(writtenBytes) + L" transformed (zero sectors left untouched).";
         dlg.UpdateLines(doneLine1.c_str(), doneLine2.c_str());
